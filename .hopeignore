@@ -1,0 +1,10 @@
+.github/*
+huggingface.co/*
+wandb/*
+examples/*
+ckpt/*
+outputs/*
+wandb/*
+datasets/*
+merged_ckpt/*
+evaluation/*
