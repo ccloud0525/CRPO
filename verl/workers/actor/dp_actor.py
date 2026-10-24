@@ -21,8 +21,9 @@ import itertools
 import logging
 import os
 from types import SimpleNamespace
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
+import numpy as np
 import torch
 import copy
 from torch import nn
@@ -30,7 +31,14 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
 import verl.utils.torch_functional as verl_F
 from verl import DataProto
-from verl.trainer.ppo.core_algos import agg_loss, compute_crpo_loss, compute_policy_loss, kl_penalty
+from verl.trainer.ppo.core_algos import (
+    agg_loss,
+    compute_crpo_group_weights,
+    compute_crpo_grpo_loss,
+    compute_crpo_token_stats,
+    compute_policy_loss,
+    kl_penalty,
+)
 from verl.utils.debug import GPUMemoryLogger
 from verl.utils.device import get_device_name, get_torch_device, is_cuda_available, is_npu_available
 from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
@@ -68,6 +76,45 @@ class TrustRegionTeacher(nn.Module):
         student_logits = student_out.logits if hasattr(student_out, "logits") else student_out[0]
         logits = torch.lerp(ref_logits, student_logits, self.mix_coef)
         return SimpleNamespace(logits=logits)
+
+
+def _crpo_check_groups_on_rank(uids: np.ndarray) -> None:
+    """Fail if the rollouts of one prompt are spread over several data-parallel ranks."""
+    local_uids = set(uids.tolist())
+    gathered = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(gathered, sorted(local_uids))
+    for rank, rank_uids in enumerate(gathered):
+        rank_uids = set(rank_uids)
+        # sequence-parallel peers hold identical data
+        if rank_uids != local_uids and rank_uids & local_uids:
+            raise RuntimeError(
+                f"CRPO needs all rollouts of a prompt on one data-parallel rank, but rank {torch.distributed.get_rank()} "
+                f"shares uids with rank {rank}. Keep trainer.balance_batch enabled and make data.train_batch_size a "
+                f"multiple of the data-parallel size."
+            )
+
+
+def _crpo_group_mini_batches(uids: np.ndarray, mini_batch_size: int) -> List[np.ndarray]:
+    """Split the local samples into mini-batches of exactly ``mini_batch_size`` samples made of whole groups."""
+    groups = {}
+    for i, uid in enumerate(uids):
+        groups.setdefault(uid, []).append(i)
+
+    mini_batches, current = [], []
+    for indices in groups.values():
+        current.extend(indices)
+        if len(current) == mini_batch_size:
+            mini_batches.append(np.asarray(current))
+            current = []
+        elif len(current) > mini_batch_size:
+            break
+    if current or len(mini_batches) * mini_batch_size != len(uids):
+        raise ValueError(
+            f"CRPO needs every mini-batch to hold whole rollout groups, but {len(uids)} local samples with group sizes "
+            f"{sorted({len(g) for g in groups.values()})} cannot be split into mini-batches of {mini_batch_size}. "
+            f"Make actor.ppo_mini_batch_size (in prompts) a multiple of the data-parallel size."
+        )
+    return mini_batches
 
 
 class DataParallelPPOActor(BasePPOActor):
@@ -184,7 +231,8 @@ class DataParallelPPOActor(BasePPOActor):
                     logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
                     logits_rmpad.div_(temperature)
 
-                    inplace_backward = not calculate_entropy
+                    # the in-place backward overwrites logits_rmpad, which entropy and top-k still read
+                    inplace_backward = not (calculate_entropy or use_topk)
                     log_probs = logprobs_from_logits(
                         logits=logits_rmpad,
                         labels=input_ids_rmpad_rolled,
@@ -307,7 +355,11 @@ class DataParallelPPOActor(BasePPOActor):
 
                     logits.div_(temperature)
                     logits = logits[:, -response_length - 1 : -1, :]  # (bsz, response_length, vocab_size)
-                    log_probs = logprobs_from_logits(logits, micro_batch["responses"])
+                    log_probs = logprobs_from_logits(
+                        logits,
+                        micro_batch["responses"],
+                        inplace_backward=not (calculate_entropy or use_topk),
+                    )
                     if use_topk:
                         if topk_indices_input is not None:
                             topk_logits = torch.gather(logits, dim=-1, index=topk_indices_input)
@@ -432,33 +484,27 @@ class DataParallelPPOActor(BasePPOActor):
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def update_policy(self, data: DataProto):
+        loss_mode = self.config.get("policy_loss", {}).get("loss_mode", "vanilla")
+        crpo_enabled = loss_mode == "crpo"
+        if crpo_enabled and "teacher_input_ids" in data.batch.keys() and "uid" in data.non_tensor_batch.keys():
+            return self._update_policy_crpo(data)
+
         self.actor_module.train()
 
         temperature = data.meta_info["temperature"]
         multi_turn = data.meta_info.get("multi_turn", False)
-
-        loss_mode = self.config.get("policy_loss", {}).get("loss_mode", "vanilla")
-        crpo_enabled = loss_mode == "crpo"
-        crpo_cfg = self.config.get("crpo", {})
 
         select_keys = ["responses", "input_ids", "attention_mask", "position_ids", "old_log_probs", "advantages"]
         if multi_turn or "loss_mask" in data.batch.keys():
             select_keys.append("loss_mask")
         if self.config.use_kl_loss:
             select_keys.append("ref_log_prob")
-        if crpo_enabled:
-            for k in ["teacher_input_ids", "teacher_attention_mask", "teacher_position_ids",
-                      "self_distillation_mask"]:
-                if k in data.batch.keys():
-                    select_keys.append(k)
 
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
         non_tensor_select_keys = []
         if has_multi_modal_inputs:
             non_tensor_select_keys.append("multi_modal_inputs")
-        if crpo_enabled and "uid" in data.non_tensor_batch.keys():
-            non_tensor_select_keys.append("uid")
 
         if non_tensor_select_keys:
             num_mini_batches = data.batch.batch_size[0] // self.config.ppo_mini_batch_size
@@ -488,21 +534,7 @@ class DataParallelPPOActor(BasePPOActor):
                     else:
                         micro_batches = mini_batch.split(self.config.ppo_micro_batch_size_per_gpu)
 
-                # Build uid -> group_index for CRPO
-                group_index_tensor = None
-                if crpo_enabled and isinstance(mini_batch, DataProto) and "uid" in mini_batch.non_tensor_batch:
-                    uids = mini_batch.non_tensor_batch["uid"]
-                    uid_to_idx = {}
-                    group_ids = []
-                    for uid in uids:
-                        if uid not in uid_to_idx:
-                            uid_to_idx[uid] = len(uid_to_idx)
-                        group_ids.append(uid_to_idx[uid])
-                    group_index_tensor = torch.tensor(group_ids, dtype=torch.long)
-
                 self.actor_optimizer.zero_grad()
-
-                micro_offset = 0
 
                 for micro_data in micro_batches:
                     if isinstance(micro_data, DataProto):
@@ -530,119 +562,35 @@ class DataParallelPPOActor(BasePPOActor):
                     loss_agg_mode = self.config.loss_agg_mode
 
                     calculate_entropy = entropy_coeff != 0
-                    distill_topk = crpo_cfg.get("distillation_topk", None) if crpo_enabled else None
-                    need_topk = crpo_enabled and "teacher_input_ids" in micro_data and distill_topk is not None
+                    entropy, log_prob = self._forward_micro_batch(micro_batch=micro_data, temperature=temperature, calculate_entropy=calculate_entropy)
 
-                    if need_topk:
-                        entropy, log_prob, student_topk_log_probs, student_topk_indices = self._forward_micro_batch(
-                            micro_batch=micro_data, temperature=temperature,
-                            calculate_entropy=calculate_entropy, distill_topk=distill_topk,
-                        )
+                    pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower = compute_policy_loss(
+                        old_log_prob=old_log_prob, log_prob=log_prob, advantages=advantages,
+                        response_mask=response_mask, cliprange=clip_ratio,
+                        cliprange_low=clip_ratio_low, cliprange_high=clip_ratio_high,
+                        clip_ratio_c=clip_ratio_c, loss_agg_mode=loss_agg_mode,
+                    )
+
+                    if calculate_entropy:
+                        entropy_loss = agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+                        policy_loss = pg_loss - entropy_loss * entropy_coeff
                     else:
-                        entropy, log_prob = self._forward_micro_batch(micro_batch=micro_data, temperature=temperature, calculate_entropy=calculate_entropy)
-
-                    if crpo_enabled and "teacher_input_ids" in micro_data:
-                        if not need_topk:
-                            student_topk_log_probs = None
-                            student_topk_indices = None
-
-                        teacher_module = self.teacher_module if self.teacher_module is not None else self.actor_module
-                        teacher_micro_batch = {
-                            "input_ids": micro_data["teacher_input_ids"],
-                            "attention_mask": micro_data["teacher_attention_mask"],
-                            "position_ids": micro_data["teacher_position_ids"],
-                            "responses": micro_data["responses"],
-                        }
-                        with torch.no_grad():
-                            teacher_result = self._forward_micro_batch(
-                                micro_batch=teacher_micro_batch, temperature=temperature,
-                                calculate_entropy=False, distill_topk=distill_topk,
-                                topk_indices=student_topk_indices, module=teacher_module,
-                            )
-                        if distill_topk is not None and student_topk_indices is not None:
-                            _, teacher_log_probs, teacher_topk_log_probs, _ = teacher_result
-                        else:
-                            _, teacher_log_probs = teacher_result
-                            teacher_topk_log_probs = None
-
-                        self_distillation_mask = micro_data.get("self_distillation_mask", None)
-                        micro_group_index = None
-                        if group_index_tensor is not None:
-                            micro_group_index = group_index_tensor[micro_offset:micro_offset + micro_bs].to(responses.device)
-
-                        if micro_group_index is not None:
-                            pg_loss, pg_metrics = compute_crpo_loss(
-                                student_log_probs=log_prob,
-                                teacher_log_probs=teacher_log_probs,
-                                response_mask=response_mask,
-                                group_index=micro_group_index,
-                                crpo_config=crpo_cfg,
-                                student_topk_log_probs=student_topk_log_probs,
-                                teacher_topk_log_probs=teacher_topk_log_probs,
-                                self_distillation_mask=self_distillation_mask,
-                                old_log_prob=old_log_prob,
-                                log_prob=log_prob,
-                                advantages=advantages,
-                            )
-                            append_to_dict(metrics, pg_metrics)
-                        else:
-                            pg_loss, _, _, _ = compute_policy_loss(
-                                old_log_prob=old_log_prob, log_prob=log_prob, advantages=advantages,
-                                response_mask=response_mask, cliprange=clip_ratio,
-                                cliprange_low=clip_ratio_low, cliprange_high=clip_ratio_high,
-                                clip_ratio_c=clip_ratio_c, loss_agg_mode=loss_agg_mode,
-                            )
-
                         policy_loss = pg_loss
-                        if calculate_entropy and entropy is not None:
-                            entropy_agg = agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
-                            policy_loss = policy_loss - entropy_agg * entropy_coeff
 
-                        # Lightweight metrics (avoid redundant compute_policy_loss call)
-                        with torch.no_grad():
-                            ratio = torch.exp(log_prob - old_log_prob)
-                            kl = (ratio - 1) - (log_prob - old_log_prob)
-                            ppo_kl = (kl * response_mask).sum() / response_mask.sum()
-                            clipped = (ratio > (1 + clip_ratio)) | (ratio < (1 - clip_ratio))
-                            pg_clipfrac = (clipped.float() * response_mask).sum() / response_mask.sum()
+                    if self.config.use_kl_loss:
+                        ref_log_prob = micro_data["ref_log_prob"]
+                        kld = kl_penalty(logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=self.config.kl_loss_type)
+                        kl_loss = agg_loss(loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+                        policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
+                        metrics["actor/kl_loss"] = kl_loss.detach().item()
+                        metrics["actor/kl_coef"] = self.config.kl_loss_coef
 
-                        step_metrics = {
-                            "actor/crpo_loss": pg_loss.detach().item(),
-                            "actor/pg_clipfrac": pg_clipfrac.item(),
-                            "actor/ppo_kl": ppo_kl.item(),
-                        }
-                        if calculate_entropy and entropy is not None:
-                            step_metrics["actor/entropy"] = entropy_agg.detach().item()
-
-                    else:
-                        # Standard PPO path
-                        pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower = compute_policy_loss(
-                            old_log_prob=old_log_prob, log_prob=log_prob, advantages=advantages,
-                            response_mask=response_mask, cliprange=clip_ratio,
-                            cliprange_low=clip_ratio_low, cliprange_high=clip_ratio_high,
-                            clip_ratio_c=clip_ratio_c, loss_agg_mode=loss_agg_mode,
-                        )
-
-                        if calculate_entropy:
-                            entropy_loss = agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
-                            policy_loss = pg_loss - entropy_loss * entropy_coeff
-                        else:
-                            policy_loss = pg_loss
-
-                        if self.config.use_kl_loss:
-                            ref_log_prob = micro_data["ref_log_prob"]
-                            kld = kl_penalty(logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=self.config.kl_loss_type)
-                            kl_loss = agg_loss(loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
-                            policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
-                            metrics["actor/kl_loss"] = kl_loss.detach().item()
-                            metrics["actor/kl_coef"] = self.config.kl_loss_coef
-
-                        step_metrics = {
-                            "actor/pg_loss": pg_loss.detach().item(),
-                            "actor/pg_clipfrac": pg_clipfrac.detach().item(),
-                            "actor/ppo_kl": ppo_kl.detach().item(),
-                            "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
-                        }
+                    step_metrics = {
+                        "actor/pg_loss": pg_loss.detach().item(),
+                        "actor/pg_clipfrac": pg_clipfrac.detach().item(),
+                        "actor/ppo_kl": ppo_kl.detach().item(),
+                        "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
+                    }
 
                     if self.config.use_dynamic_bsz:
                         loss = policy_loss * (micro_bs / self.config.ppo_mini_batch_size)
@@ -651,7 +599,6 @@ class DataParallelPPOActor(BasePPOActor):
                     loss.backward()
 
                     append_to_dict(metrics, step_metrics)
-                    micro_offset += micro_bs
 
                 grad_norm = self._optimizer_step()
                 if torch.isfinite(grad_norm).item():
@@ -659,6 +606,220 @@ class DataParallelPPOActor(BasePPOActor):
                 append_to_dict(metrics, {"actor/grad_norm": grad_norm.detach().item()})
 
         if crpo_enabled and did_update:
+            self._update_teacher()
+        self.actor_optimizer.zero_grad()
+        return metrics
+
+    def _crpo_teacher_forward(self, micro_data, temperature, student_topk_indices):
+        teacher_module = self.teacher_module if self.teacher_module is not None else self.actor_module
+        teacher_micro_batch = {
+            "input_ids": micro_data["teacher_input_ids"],
+            "attention_mask": micro_data["teacher_attention_mask"],
+            "position_ids": micro_data["teacher_position_ids"],
+            "responses": micro_data["responses"],
+        }
+        with torch.no_grad():
+            teacher_result = self._forward_micro_batch(
+                micro_batch=teacher_micro_batch, temperature=temperature, calculate_entropy=False,
+                topk_indices=student_topk_indices, module=teacher_module,
+            )
+        if student_topk_indices is not None:
+            _, teacher_log_probs, teacher_topk_log_probs, _ = teacher_result
+        else:
+            _, teacher_log_probs = teacher_result
+            teacher_topk_log_probs = None
+        return teacher_log_probs, teacher_topk_log_probs
+
+    def _update_policy_crpo(self, data: DataProto):
+        """CRPO update with the contrastive loss computed over complete rollout groups.
+
+        The Bottom-p% partition and the InfoNCE denominator couple all positions of a group, while a group is
+        spread over several micro-batches. Every mini-batch therefore holds whole groups and runs two passes: a
+        no-grad pass evaluates KL and entropies of all its samples and turns them into d(loss)/d(KL) with
+        compute_crpo_group_weights, then a gradient pass backpropagates sum(d(loss)/d(KL) * KL) micro-batch by
+        micro-batch, which gives exactly the gradient of the group-level loss.
+        """
+        self.actor_module.train()
+
+        temperature = data.meta_info["temperature"]
+        multi_turn = data.meta_info.get("multi_turn", False)
+        crpo_cfg = self.config.get("crpo", {})
+        distill_topk = crpo_cfg.get("distillation_topk", None)
+        combine_grpo = crpo_cfg.get("combine_grpo", False)
+        crpo_weight = crpo_cfg.get("crpo_weight", 1.0)
+        grpo_weight = crpo_cfg.get("grpo_weight", 1.0)
+        clip_ratio = self.config.clip_ratio
+        entropy_coeff = self.config.entropy_coeff
+        loss_agg_mode = self.config.loss_agg_mode
+        calculate_entropy = entropy_coeff != 0
+        device = get_torch_device().current_device()
+        world_size = torch.distributed.get_world_size()
+
+        select_keys = [
+            "responses", "input_ids", "attention_mask", "position_ids", "old_log_probs", "advantages",
+            "teacher_input_ids", "teacher_attention_mask", "teacher_position_ids",
+        ]
+        if multi_turn or "loss_mask" in data.batch.keys():
+            select_keys.append("loss_mask")
+        if "self_distillation_mask" in data.batch.keys():
+            select_keys.append("self_distillation_mask")
+        has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
+        non_tensor_select_keys = ["uid"] + (["multi_modal_inputs"] if has_multi_modal_inputs else [])
+        data = data.select(select_keys, non_tensor_select_keys)
+
+        uids = data.non_tensor_batch["uid"]
+        _crpo_check_groups_on_rank(uids)
+        mini_batch_indices = _crpo_group_mini_batches(uids, self.config.ppo_mini_batch_size)
+
+        def to_device(micro_data):
+            if isinstance(micro_data, DataProto):
+                return {**micro_data.batch.to(device), **micro_data.non_tensor_batch}
+            return micro_data.to(device)
+
+        metrics = {}
+        did_update = False
+        for epoch in range(self.config.ppo_epochs):
+            for mini_idx in mini_batch_indices:
+                mini_batch = data.select_idxs(mini_idx)
+                mini_size = len(mini_batch)
+                group_index = torch.as_tensor(np.unique(mini_batch.non_tensor_batch["uid"], return_inverse=True)[1], device=device)
+
+                if has_multi_modal_inputs:
+                    num_micro_batches = mini_size // self.config.ppo_micro_batch_size_per_gpu
+                    micro_batches = mini_batch.chunk(num_micro_batches)
+                    micro_indices = np.array_split(np.arange(mini_size), num_micro_batches)
+                elif self.config.use_dynamic_bsz:
+                    max_token_len = self.config.ppo_max_token_len_per_gpu * self.ulysses_sequence_parallel_size
+                    micro_batches, micro_indices = rearrange_micro_batches(batch=mini_batch.batch, max_token_len=max_token_len)
+                else:
+                    micro_size = self.config.ppo_micro_batch_size_per_gpu
+                    micro_batches = mini_batch.batch.split(micro_size)
+                    micro_indices = [np.arange(start, min(start + micro_size, mini_size)) for start in range(0, mini_size, micro_size)]
+                micro_indices = [torch.as_tensor(np.asarray(idx), dtype=torch.long, device=device) for idx in micro_indices]
+
+                responses = mini_batch.batch["responses"].to(device)
+                response_length = responses.size(1)
+                if multi_turn or "loss_mask" in mini_batch.batch.keys():
+                    response_mask = mini_batch.batch["loss_mask"][:, -response_length:].to(device)
+                else:
+                    response_mask = mini_batch.batch["attention_mask"][:, -response_length:].to(device)
+                crpo_mask = response_mask.float()
+                if "self_distillation_mask" in mini_batch.batch.keys():
+                    crpo_mask = crpo_mask * mini_batch.batch["self_distillation_mask"].to(device).unsqueeze(1)
+
+                # pass 1: per-token KL and entropies of the whole mini-batch
+                kl = torch.zeros(responses.shape, dtype=torch.float32, device=device)
+                student_entropy = torch.zeros_like(kl)
+                teacher_entropy = torch.zeros_like(kl)
+                teacher_cache = []
+                with torch.no_grad():
+                    for micro_data, idx in zip(micro_batches, micro_indices):
+                        micro_data = to_device(micro_data)
+                        if distill_topk is not None:
+                            _, log_prob, student_topk_log_probs, student_topk_indices = self._forward_micro_batch(
+                                micro_batch=micro_data, temperature=temperature, distill_topk=distill_topk,
+                            )
+                        else:
+                            _, log_prob = self._forward_micro_batch(micro_batch=micro_data, temperature=temperature)
+                            student_topk_log_probs, student_topk_indices = None, None
+                        teacher_log_probs, teacher_topk_log_probs = self._crpo_teacher_forward(micro_data, temperature, student_topk_indices)
+                        micro_kl, micro_student_entropy, micro_teacher_entropy = compute_crpo_token_stats(
+                            crpo_cfg, log_prob, teacher_log_probs, student_topk_log_probs, teacher_topk_log_probs,
+                        )
+                        kl[idx] = micro_kl.float()
+                        student_entropy[idx] = micro_student_entropy.float()
+                        teacher_entropy[idx] = micro_teacher_entropy.float()
+                        teacher_cache.append(tuple(
+                            None if t is None else t.cpu() for t in (student_topk_indices, teacher_log_probs, teacher_topk_log_probs)
+                        ))
+
+                kl_grad, crpo_stats = compute_crpo_group_weights(kl, student_entropy - teacher_entropy, crpo_mask, group_index, crpo_cfg)
+                global_stats = torch.tensor([crpo_stats["num_groups"], crpo_stats["loss_sum"].item()], dtype=torch.float64, device=device)
+                torch.distributed.all_reduce(global_stats)
+                global_groups, global_loss_sum = global_stats.tolist()
+                # FSDP averages gradients over all ranks, so this makes the update the mean over all groups;
+                # sequence-parallel peers count their shared groups alike, which cancels out
+                kl_grad = kl_grad * (world_size / global_groups if global_groups > 0 else 0.0)
+                crpo_loss_value = global_loss_sum / global_groups if global_groups > 0 else 0.0
+
+                valid_mask = crpo_mask > 0
+                mini_metrics = {
+                    "crpo/crpo_loss": crpo_loss_value,
+                    "crpo/positive_ratio": crpo_stats["num_positive"] / max(crpo_stats["num_valid"], 1),
+                    "crpo/num_active_groups": crpo_stats["num_groups"],
+                    "crpo/temperature": crpo_cfg.get("temperature", 0.1),
+                    "crpo/entropy_deviation_threshold": crpo_cfg.get("entropy_deviation_threshold", 0.3),
+                }
+                if valid_mask.any():
+                    mini_metrics["crpo/student_entropy"] = student_entropy[valid_mask].mean().item()
+                    mini_metrics["crpo/teacher_entropy"] = teacher_entropy[valid_mask].mean().item()
+                    mini_metrics["crpo/mean_entropy_deviation"] = (student_entropy - teacher_entropy)[valid_mask].mean().item()
+                append_to_dict(metrics, mini_metrics)
+
+                # pass 2: backpropagate sum(kl_grad * KL) plus the per-sample terms
+                self.actor_optimizer.zero_grad()
+                for micro_data, idx, cached in zip(micro_batches, micro_indices, teacher_cache):
+                    micro_data = to_device(micro_data)
+                    student_topk_indices, teacher_log_probs, teacher_topk_log_probs = (
+                        None if t is None else t.to(device) for t in cached
+                    )
+                    if student_topk_indices is not None:
+                        entropy, log_prob, student_topk_log_probs, _ = self._forward_micro_batch(
+                            micro_batch=micro_data, temperature=temperature,
+                            calculate_entropy=calculate_entropy, topk_indices=student_topk_indices,
+                        )
+                    else:
+                        entropy, log_prob = self._forward_micro_batch(
+                            micro_batch=micro_data, temperature=temperature, calculate_entropy=calculate_entropy,
+                        )
+                        student_topk_log_probs = None
+                    micro_kl, _, _ = compute_crpo_token_stats(
+                        crpo_cfg, log_prob, teacher_log_probs, student_topk_log_probs, teacher_topk_log_probs,
+                    )
+                    micro_mask = valid_mask[idx]
+                    crpo_loss = (micro_kl[micro_mask].float() * kl_grad[idx][micro_mask]).sum()
+
+                    micro_response_mask = response_mask[idx]
+                    old_log_prob = micro_data["old_log_probs"]
+                    sample_loss = torch.zeros((), dtype=torch.float32, device=device)
+                    total_loss_value = crpo_weight * crpo_loss_value
+                    if combine_grpo:
+                        grpo_loss, grpo_metrics = compute_crpo_grpo_loss(
+                            old_log_prob=old_log_prob, log_prob=log_prob, advantages=micro_data["advantages"],
+                            response_mask=micro_response_mask, crpo_config=crpo_cfg,
+                        )
+                        sample_loss = sample_loss + grpo_weight * grpo_loss
+                        total_loss_value += grpo_weight * grpo_metrics["crpo/grpo_loss"]
+                        append_to_dict(metrics, grpo_metrics)
+                    if calculate_entropy:
+                        entropy_agg = agg_loss(loss_mat=entropy, loss_mask=micro_response_mask, loss_agg_mode=loss_agg_mode)
+                        sample_loss = sample_loss - entropy_coeff * entropy_agg
+
+                    loss = crpo_weight * crpo_loss + sample_loss * (idx.numel() / mini_size)
+                    loss.backward()
+
+                    with torch.no_grad():
+                        ratio = torch.exp(log_prob - old_log_prob)
+                        approx_kl = (ratio - 1) - (log_prob - old_log_prob)
+                        ppo_kl = (approx_kl * micro_response_mask).sum() / micro_response_mask.sum()
+                        clipped = (ratio > (1 + clip_ratio)) | (ratio < (1 - clip_ratio))
+                        pg_clipfrac = (clipped.float() * micro_response_mask).sum() / micro_response_mask.sum()
+                    step_metrics = {
+                        "actor/crpo_loss": total_loss_value,
+                        "crpo/total_loss": total_loss_value,
+                        "actor/pg_clipfrac": pg_clipfrac.item(),
+                        "actor/ppo_kl": ppo_kl.item(),
+                    }
+                    if calculate_entropy:
+                        step_metrics["actor/entropy"] = entropy_agg.detach().item()
+                    append_to_dict(metrics, step_metrics)
+
+                grad_norm = self._optimizer_step()
+                if torch.isfinite(grad_norm).item():
+                    did_update = True
+                append_to_dict(metrics, {"actor/grad_norm": grad_norm.detach().item()})
+
+        if did_update:
             self._update_teacher()
         self.actor_optimizer.zero_grad()
         return metrics

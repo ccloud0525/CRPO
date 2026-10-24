@@ -1180,12 +1180,42 @@ class RayPPOTrainer:
         batch_size = attention_mask.shape[0]
         global_seqlen_lst = batch.batch["attention_mask"].view(batch_size, -1).sum(-1).tolist()  # (train_batch_size,)
         world_size = self.actor_rollout_wg.world_size
-        global_partition_lst = get_seqlen_balanced_partitions(global_seqlen_lst, k_partitions=world_size, equal_size=True)
+        loss_mode = self.config.actor_rollout_ref.actor.get("policy_loss", {}).get("loss_mode", "vanilla")
+        if loss_mode == "crpo":
+            global_partition_lst = self._group_balanced_partitions(batch.non_tensor_batch["uid"], global_seqlen_lst, world_size)
+        else:
+            global_partition_lst = get_seqlen_balanced_partitions(global_seqlen_lst, k_partitions=world_size, equal_size=True)
         # reorder based on index. The data will be automatically equally partitioned by dispatch function
         global_idx = torch.tensor([j for partition in global_partition_lst for j in partition])
         batch.reorder(global_idx)
         global_balance_stats = log_seqlen_unbalance(seqlen_list=global_seqlen_lst, partitions=global_partition_lst, prefix=logging_prefix)
         metrics.update(global_balance_stats)
+
+    def _group_balanced_partitions(self, uids, seqlen_lst, world_size):
+        """Token-balanced partitions over data-parallel ranks that keep all rollouts of a prompt (uid) together.
+
+        CRPO ranks and contrasts positions within a rollout group, so a group must not be split across ranks.
+        Returns one index list per data-parallel rank; the dispatcher hands consecutive chunks to the
+        sequence-parallel ranks of a data-parallel group, which all-gather them back.
+        """
+        sp_size = self.config.actor_rollout_ref.actor.get("ulysses_sequence_parallel_size", 1)
+        dp_size = world_size // sp_size
+
+        groups = {}
+        for i, uid in enumerate(uids):
+            groups.setdefault(uid, []).append(i)
+        groups = list(groups.values())
+        group_sizes = {len(g) for g in groups}
+        if len(group_sizes) != 1 or len(groups) % dp_size != 0:
+            raise ValueError(
+                f"CRPO keeps each rollout group on one data-parallel rank, which needs equal group sizes and a number "
+                f"of groups divisible by the data-parallel size {dp_size}; got {len(groups)} groups of sizes "
+                f"{sorted(group_sizes)}. Make data.train_batch_size a multiple of {dp_size}."
+            )
+
+        group_seqlens = [sum(seqlen_lst[i] for i in g) for g in groups]
+        group_partitions = get_seqlen_balanced_partitions(group_seqlens, k_partitions=dp_size, equal_size=True)
+        return [[i for g in partition for i in groups[g]] for partition in group_partitions]
 
     def fit(self):
         """

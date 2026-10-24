@@ -777,62 +777,36 @@ def compute_pf_ppo_reweight_data(
     return resampled_data
 
 
-def compute_crpo_loss(
+def compute_crpo_token_stats(
+    crpo_config: Any,
     student_log_probs: torch.Tensor,
     teacher_log_probs: torch.Tensor,
-    response_mask: torch.Tensor,
-    group_index: torch.Tensor,
-    crpo_config: Any,
     student_topk_log_probs: Optional[torch.Tensor] = None,
     teacher_topk_log_probs: Optional[torch.Tensor] = None,
     student_all_log_probs: Optional[torch.Tensor] = None,
     teacher_all_log_probs: Optional[torch.Tensor] = None,
-    self_distillation_mask: Optional[torch.Tensor] = None,
-    old_log_prob: Optional[torch.Tensor] = None,
-    log_prob: Optional[torch.Tensor] = None,
-    advantages: Optional[torch.Tensor] = None,
 ) -> tuple:
-    """Compute CRPO contrastive loss with entropy-deviation token classification.
-
-    Positive/negative classification: for each token position, compute the absolute
-    entropy deviation |H_teacher - H_student|. Within each group, tokens with deviation
-    below the p-th quantile (controlled by entropy_deviation_threshold) are positive;
-    the rest are negative.
-
-    Sample pair definition: each token position's teacher vs student logits.
-    Similarity function: negative KL divergence.
-
-    Optionally combines with GRPO clipped policy gradient loss via weighted sum:
-        total_loss = crpo_weight * crpo_loss + grpo_weight * grpo_loss
+    """Per-token quantities of CRPO: the KL behind the similarity sim = -KL, and both predictive entropies.
 
     Args:
-        student_log_probs: (bs, seq_len) per-token log probs, WITH gradients
-        teacher_log_probs: (bs, seq_len) per-token log probs, detached
-        response_mask: (bs, seq_len) valid token mask
-        group_index: (bs,) integer group id for each sample
-        crpo_config: dict-like config with entropy_deviation_threshold, temperature, etc.
-            - combine_grpo: (bool) whether to combine with GRPO loss, default False
-            - crpo_weight: (float) weight for CRPO loss, default 1.0
-            - grpo_weight: (float) weight for GRPO loss, default 1.0
-            - grpo_clip_ratio: (float) clip ratio for GRPO, default 0.2
-            - grpo_clip_ratio_low: (float) optional lower clip ratio
-            - grpo_clip_ratio_high: (float) optional upper clip ratio
-            - grpo_clip_ratio_c: (float) dual-clip lower bound, default 3.0
-        old_log_prob: (bs, seq_len) old policy log probs, required when combine_grpo=True
-        log_prob: (bs, seq_len) current policy log probs, required when combine_grpo=True
-        advantages: (bs, seq_len) advantage estimates, required when combine_grpo=True
+        crpo_config: dict-like config with alpha, full_logit_distillation, distillation_topk, distillation_add_tail
+        student_log_probs: (bs, seq_len) per-token log probs of the student
+        teacher_log_probs: (bs, seq_len) per-token log probs of the teacher, detached
+        student_topk_log_probs: (bs, seq_len, k) student log probs on its own top-k tokens
+        teacher_topk_log_probs: (bs, seq_len, k) teacher log probs gathered at the student's top-k tokens
+        student_all_log_probs: (bs, seq_len, vocab) full student distribution
+        teacher_all_log_probs: (bs, seq_len, vocab) full teacher distribution
+
+    Returns:
+        kl: (bs, seq_len), differentiable w.r.t. the student inputs
+        student_entropy: (bs, seq_len), detached
+        teacher_entropy: (bs, seq_len), detached
     """
-    metrics: dict = {}
     eps = 1e-8
-    entropy_deviation_threshold = crpo_config.get("entropy_deviation_threshold", 0.3)
-    temperature = crpo_config.get("temperature", 0.1)
     alpha = crpo_config.get("alpha", 1.0)
     full_logit = crpo_config.get("full_logit_distillation", True)
     use_topk = full_logit and crpo_config.get("distillation_topk", None) is not None
     distillation_add_tail = crpo_config.get("distillation_add_tail", True)
-    combine_grpo = crpo_config.get("combine_grpo", False)
-    crpo_weight = crpo_config.get("crpo_weight", 1.0)
-    grpo_weight = crpo_config.get("grpo_weight", 1.0)
 
     def _compute_kl(p_log: torch.Tensor, q_log: torch.Tensor) -> torch.Tensor:
         if p_log.dim() == 2:
@@ -898,111 +872,121 @@ def compute_crpo_loss(
         student_entropy = _compute_entropy(student_log_probs.detach()).detach()
         teacher_entropy = _compute_entropy(teacher_log_probs.detach()).detach()
 
-    entropy_deviation = student_entropy - teacher_entropy
+    return kl_for_loss, student_entropy, teacher_entropy
 
-    loss_mask = response_mask.float()
-    if self_distillation_mask is not None:
-        loss_mask = loss_mask * self_distillation_mask.unsqueeze(1)
 
-    unique_groups = torch.unique(group_index)
-    group_losses = []
-    total_positive_tokens = 0
-    total_valid_tokens = 0
+def compute_crpo_group_weights(
+    kl: torch.Tensor,
+    entropy_deviation: torch.Tensor,
+    loss_mask: torch.Tensor,
+    group_index: torch.Tensor,
+    crpo_config: Any,
+) -> tuple:
+    """Contrastive partition and InfoNCE loss of CRPO over complete rollout groups.
 
-    for gid in unique_groups:
-        g_mask_seq = (group_index == gid)
-        g_indices = torch.where(g_mask_seq)[0]
+    Within every group g (all rollouts of one prompt), positions whose entropy deviation H_student - H_teacher
+    is at most the p-th quantile of the group (p = entropy_deviation_threshold) are positive, the rest are
+    negative, and with sim = -KL:
 
-        g_response_mask = loss_mask[g_indices]
-        g_kl_loss = kl_for_loss[g_indices]
-        g_entropy_dev = entropy_deviation[g_indices]
+        L_g = -(logsumexp_{P_g}(sim / tau) - logsumexp_{P_g + N_g}(sim / tau)) / |P_g|
 
-        g_valid_mask = g_response_mask > 0
+    The quantile and the denominator are group-level quantities, so all rollouts of a group must be passed in
+    the same call. The gradient w.r.t. KL is returned instead of a loss graph, so that sum(kl_grad * KL) can be
+    backpropagated over any split of the groups into micro-batches.
+
+    Args:
+        kl: (bs, seq_len) per-token KL, treated as a constant
+        entropy_deviation: (bs, seq_len) H_student - H_teacher
+        loss_mask: (bs, seq_len) valid positions
+        group_index: (bs,) integer group id for each sample
+        crpo_config: dict-like config with entropy_deviation_threshold, temperature
+
+    Returns:
+        kl_grad: (bs, seq_len) d(sum_g L_g) / d KL, zero outside loss_mask
+        stats: dict with loss_sum (sum_g L_g), num_groups (groups with a loss), num_positive, num_valid
+    """
+    entropy_deviation_threshold = crpo_config.get("entropy_deviation_threshold", 0.3)
+    temperature = crpo_config.get("temperature", 0.1)
+
+    sim_scaled = -kl.detach().float() / temperature
+    valid_mask = loss_mask > 0
+    kl_grad = torch.zeros_like(sim_scaled)
+    loss_sum = sim_scaled.new_zeros(())
+    num_groups = 0
+    num_positive = 0
+    num_valid = 0
+
+    for gid in torch.unique(group_index):
+        g_valid_mask = valid_mask & (group_index == gid).unsqueeze(-1)
         n_valid = g_valid_mask.sum().item()
         if n_valid == 0:
             continue
+        num_valid += n_valid
 
-        total_valid_tokens += n_valid
-
-        # Adaptive threshold: use the p-th quantile of entropy deviation within this group
-        valid_devs = g_entropy_dev[g_valid_mask]
-        group_threshold = torch.quantile(valid_devs.float(), entropy_deviation_threshold)
-        positive_mask = (g_entropy_dev <= group_threshold) & g_valid_mask
-
+        group_threshold = torch.quantile(entropy_deviation[g_valid_mask].float(), entropy_deviation_threshold)
+        positive_mask = (entropy_deviation <= group_threshold) & g_valid_mask
         n_positive = positive_mask.sum().item()
-        total_positive_tokens += n_positive
-
+        num_positive += n_positive
         if n_positive == 0:
             continue
 
-        sim = -g_kl_loss
-        sim_masked = sim.clone()
-        sim_masked[~g_valid_mask] = -1e9
-
-        sim_scaled = sim_masked / temperature
         log_denominator = torch.logsumexp(sim_scaled[g_valid_mask], dim=0)
+        log_numerator = torch.logsumexp(sim_scaled[positive_mask], dim=0)
+        loss_sum = loss_sum - (log_numerator - log_denominator) / n_positive
+        num_groups += 1
 
-        sim_pos = sim_scaled[positive_mask]
-        log_numerator = torch.logsumexp(sim_pos, dim=0)
+        # dL_g/dsim_j = (softmax_all_j - softmax_P_j * [j in P]) / |P_g| on sim / tau, and sim = -KL
+        kl_grad[g_valid_mask] = -torch.exp(sim_scaled[g_valid_mask] - log_denominator) / (temperature * n_positive)
+        kl_grad[positive_mask] += torch.exp(sim_scaled[positive_mask] - log_numerator) / (temperature * n_positive)
 
-        group_loss = -(log_numerator - log_denominator) / n_positive
-        group_losses.append(group_loss)
+    stats = {"loss_sum": loss_sum, "num_groups": num_groups, "num_positive": num_positive, "num_valid": num_valid}
+    return kl_grad, stats
 
-    if len(group_losses) == 0:
-        # Use a zero-valued loss that still connects to model parameters,
-        # so that FSDP reduce_scatter hooks fire during backward (avoids cross-rank deadlock).
-        crpo_loss = (student_log_probs * response_mask).sum() * 0.0
-        metrics["crpo/positive_ratio"] = 0.0
-        metrics["crpo/num_active_groups"] = 0
-    else:
-        crpo_loss = torch.stack(group_losses).mean()
-        metrics["crpo/positive_ratio"] = total_positive_tokens / max(total_valid_tokens, 1)
-        metrics["crpo/num_active_groups"] = len(group_losses)
 
-    if combine_grpo:
-        assert old_log_prob is not None and log_prob is not None and advantages is not None, \
-            "old_log_prob, log_prob, and advantages are required when combine_grpo=True"
-        grpo_clip_ratio = crpo_config.get("grpo_clip_ratio", 0.2)
-        grpo_clip_ratio_low = crpo_config.get("grpo_clip_ratio_low", None) or grpo_clip_ratio
-        grpo_clip_ratio_high = crpo_config.get("grpo_clip_ratio_high", None) or grpo_clip_ratio
-        grpo_clip_ratio_c = crpo_config.get("grpo_clip_ratio_c", 3.0)
+def compute_crpo_grpo_loss(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    crpo_config: Any,
+) -> tuple:
+    """Clipped GRPO policy-gradient term of CRPO* (combine_grpo=True).
 
-        negative_approx_kl = log_prob - old_log_prob
-        negative_approx_kl = torch.clamp(negative_approx_kl, min=-20.0, max=20.0)
-        ratio = torch.exp(negative_approx_kl)
+    Args:
+        old_log_prob: (bs, seq_len) old policy log probs
+        log_prob: (bs, seq_len) current policy log probs
+        advantages: (bs, seq_len) advantage estimates
+        response_mask: (bs, seq_len) valid token mask
+        crpo_config: dict-like config with grpo_clip_ratio, grpo_clip_ratio_low/high, grpo_clip_ratio_c
+    """
+    metrics: dict = {}
+    grpo_clip_ratio = crpo_config.get("grpo_clip_ratio", 0.2)
+    grpo_clip_ratio_low = crpo_config.get("grpo_clip_ratio_low", None) or grpo_clip_ratio
+    grpo_clip_ratio_high = crpo_config.get("grpo_clip_ratio_high", None) or grpo_clip_ratio
+    grpo_clip_ratio_c = crpo_config.get("grpo_clip_ratio_c", 3.0)
 
-        pg_losses1 = -advantages * ratio
-        pg_losses2 = -advantages * torch.clamp(ratio, 1 - grpo_clip_ratio_low, 1 + grpo_clip_ratio_high)
-        clip_pg_losses1 = torch.maximum(pg_losses1, pg_losses2)
+    negative_approx_kl = log_prob - old_log_prob
+    negative_approx_kl = torch.clamp(negative_approx_kl, min=-20.0, max=20.0)
+    ratio = torch.exp(negative_approx_kl)
 
-        pg_losses3 = -advantages * grpo_clip_ratio_c
-        clip_pg_losses2 = torch.min(pg_losses3, clip_pg_losses1)
+    pg_losses1 = -advantages * ratio
+    pg_losses2 = -advantages * torch.clamp(ratio, 1 - grpo_clip_ratio_low, 1 + grpo_clip_ratio_high)
+    clip_pg_losses1 = torch.maximum(pg_losses1, pg_losses2)
 
-        pg_losses = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
+    pg_losses3 = -advantages * grpo_clip_ratio_c
+    clip_pg_losses2 = torch.min(pg_losses3, clip_pg_losses1)
 
-        grpo_loss = verl_F.masked_mean(pg_losses, response_mask)
+    pg_losses = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
 
-        loss = crpo_weight * crpo_loss + grpo_weight * grpo_loss
+    grpo_loss = verl_F.masked_mean(pg_losses, response_mask)
 
-        pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses1).float(), response_mask)
-        pg_clipfrac_lower = verl_F.masked_mean(
-            torch.gt(clip_pg_losses1, pg_losses3) * (advantages < 0).float(), response_mask
-        )
-        metrics["crpo/crpo_loss"] = crpo_loss.detach().item()
-        metrics["crpo/grpo_loss"] = grpo_loss.detach().item()
-        metrics["crpo/grpo_kl"] = verl_F.masked_mean(-negative_approx_kl, response_mask).detach().item()
-        metrics["crpo/grpo_clipfrac"] = pg_clipfrac.detach().item()
-        metrics["crpo/grpo_clipfrac_lower"] = pg_clipfrac_lower.detach().item()
-    else:
-        loss = crpo_loss
-        metrics["crpo/crpo_loss"] = crpo_loss.detach().item()
+    pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses1).float(), response_mask)
+    pg_clipfrac_lower = verl_F.masked_mean(
+        torch.gt(clip_pg_losses1, pg_losses3) * (advantages < 0).float(), response_mask
+    )
+    metrics["crpo/grpo_loss"] = grpo_loss.detach().item()
+    metrics["crpo/grpo_kl"] = verl_F.masked_mean(-negative_approx_kl, response_mask).detach().item()
+    metrics["crpo/grpo_clipfrac"] = pg_clipfrac.detach().item()
+    metrics["crpo/grpo_clipfrac_lower"] = pg_clipfrac_lower.detach().item()
 
-    metrics["crpo/total_loss"] = loss.detach().item()
-    metrics["crpo/temperature"] = temperature
-    metrics["crpo/entropy_deviation_threshold"] = entropy_deviation_threshold
-    if (loss_mask > 0).any():
-        metrics["crpo/student_entropy"] = student_entropy[loss_mask > 0].mean().item()
-        metrics["crpo/teacher_entropy"] = teacher_entropy[loss_mask > 0].mean().item()
-        metrics["crpo/mean_entropy_deviation"] = entropy_deviation[loss_mask > 0].mean().item()
-
-    return loss, metrics
+    return grpo_loss, metrics
