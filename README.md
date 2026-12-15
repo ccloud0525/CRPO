@@ -20,7 +20,7 @@ For a prompt $`x`$, sample $`G`$ rollouts. At a model-generated position $`(i,t)
 
 ### Student top-K distributions and detached teacher
 
-Write $`s=\pi_\theta(\cdot\mid S_{i,t})`$ and $`q=\operatorname{sg}(\pi_{\theta'}(\cdot\mid T_{i,t}))`$, where $`\operatorname{sg}`$ stops the teacher gradient. Select $`\mathcal{V}_K=\operatorname{TopK}(s)`$ **from the student**, then evaluate both distributions on this same support. Preserve the original probabilities and aggregate all omitted vocabulary mass into one tail symbol:
+Write $`s=\pi_\theta(\cdot\mid S_{i,t})`$ and $`q=\mathrm{sg}(\pi_{\theta'}(\cdot\mid T_{i,t}))`$, where $`\mathrm{sg}`$ stops the teacher gradient. Select $`\mathcal{V}_K=\mathrm{TopK}(s)`$ **from the student**, then evaluate both distributions on this same support. Preserve the original probabilities and aggregate all omitted vocabulary mass into one tail symbol:
 
 ```math
 \begin{aligned}
@@ -54,12 +54,12 @@ This is a coarsened $`K+1`$-symbol distribution, rather than a renormalization o
 
 Let $`\mathcal{M}_x`$ contain all eligible model-generated positions across the rollouts **for the same prompt**. Rank the signed gap $`\Delta_{i,t}=\widehat{H}_K(s)-\widehat{H}_K(q)`$ within $`\mathcal{M}_x`$. The bottom $`p`$ fraction forms $`\mathcal{P}_x`$; the remaining positions form $`\mathcal{N}_x`$. Selection is detached from the gradient. A small gap is the paper's proxy for reflective exploration; a large gap indicates possible exposure bias.
 
-With $`\operatorname{sim}_{i,t}=-\widehat{\mathrm{KL}}_K(s\Vert q)`$, the per-prompt objective is
+With $`\mathrm{sim}_{i,t}=-\widehat{\mathrm{KL}}_K(s\Vert q)`$, the per-prompt objective is
 
 ```math
 \mathcal{L}_{\mathrm{CRPO}}(x)
-=-\log\frac{\sum_{(i,t)\in\mathcal{P}_x}\exp(\operatorname{sim}_{i,t}/\tau)}
-{\sum_{(i,t)\in\mathcal{M}_x}\exp(\operatorname{sim}_{i,t}/\tau)}.
+=-\log\frac{\sum_{(i,t)\in\mathcal{P}_x}\exp(\mathrm{sim}_{i,t}/\tau)}
+{\sum_{(i,t)\in\mathcal{M}_x}\exp(\mathrm{sim}_{i,t}/\tau)}.
 ```
 
 Training averages the group objectives. Minimization pulls positive positions toward the teacher and pushes negative positions away. The numerator is a sum, with no additional division by the number of positive positions. The paper uses $`p=0.3`$ and $`\tau=1.0`$.
