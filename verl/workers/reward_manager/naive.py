@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections import defaultdict
-
 import torch
 
 from verl import DataProto
@@ -30,17 +28,17 @@ class NaiveRewardManager:
         self.reward_fn_key = reward_fn_key
 
     def __call__(self, data: DataProto, return_dict=False):
-        """We will expand this function gradually based on the available datasets"""
-
-        # If there is rm score, we directly return rm score. Otherwise, we compute via rm_score_fn
-        if "rm_scores" in data.batch.keys():
-            if return_dict:
-                return {"reward_tensor": data.batch["rm_scores"]}
-            else:
+        """Return token rewards and row-aligned optional scoring metadata."""
+        if "rm_scores" in data.batch:
+            if not return_dict:
                 return data.batch["rm_scores"]
+            rows = data.non_tensor_batch.get("reward_extra_info", [])
+            keys = dict.fromkeys(key for row in rows for key in row)
+            reward_extra_info = {key: [row.get(key) for row in rows] for key in keys}
+            return {"reward_tensor": data.batch["rm_scores"], "reward_extra_info": reward_extra_info}
 
         reward_tensor = torch.zeros_like(data.batch["responses"], dtype=torch.float32)
-        reward_extra_info = defaultdict(list)
+        reward_extra_info = {}
 
         already_print_data_sources = {}
 
@@ -51,12 +49,14 @@ class NaiveRewardManager:
 
             prompt_length = prompt_ids.shape[-1]
 
-            valid_prompt_length = data_item.batch["attention_mask"][:prompt_length].sum()
-            valid_prompt_ids = prompt_ids[-valid_prompt_length:]
+            valid_prompt_ids = prompt_ids[data_item.batch["attention_mask"][:prompt_length].bool()]
 
             response_ids = data_item.batch["responses"]
-            valid_response_length = data_item.batch["attention_mask"][prompt_length:].sum()
-            valid_response_ids = response_ids[:valid_response_length]
+            response_mask = data_item.batch["attention_mask"][prompt_length:].bool()
+            response_positions = response_mask.nonzero(as_tuple=True)[0]
+            if response_positions.numel() == 0:
+                raise ValueError(f"Cannot place an outcome reward on an empty response (row {i}).")
+            valid_response_ids = response_ids[response_mask]
 
             # decode
             prompt_str = self.tokenizer.decode(valid_prompt_ids, skip_special_tokens=True)
@@ -66,10 +66,9 @@ class NaiveRewardManager:
 
             data_source = data_item.non_tensor_batch[self.reward_fn_key]
 
-            extra_info = data_item.non_tensor_batch.get("extra_info", None)
-            # add tokenizer to extra_info if not exists
-            if extra_info is None or extra_info.get("tokenizer") is None:
-                extra_info = {"tokenizer": self.tokenizer}
+            extra_info = dict(data_item.non_tensor_batch.get("extra_info") or {})
+            if extra_info.get("tokenizer") is None:
+                extra_info["tokenizer"] = self.tokenizer
 
             score = self.compute_score(
                 data_source=data_source,
@@ -80,13 +79,15 @@ class NaiveRewardManager:
 
             if isinstance(score, dict):
                 reward = score["score"]
-                # Store the information including original reward
-                for key, value in score.items():
-                    reward_extra_info[key].append(value)
+                for key in score:
+                    if key not in reward_extra_info:
+                        reward_extra_info[key] = [None] * i
             else:
                 reward = score
+            for key, values in reward_extra_info.items():
+                values.append(score.get(key) if isinstance(score, dict) else None)
 
-            reward_tensor[i, valid_response_length - 1] = reward
+            reward_tensor[i, response_positions[-1]] = reward
 
             if data_source not in already_print_data_sources:
                 already_print_data_sources[data_source] = 0

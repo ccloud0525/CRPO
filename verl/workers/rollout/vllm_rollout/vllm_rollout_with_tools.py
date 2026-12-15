@@ -280,7 +280,7 @@ class vLLMRolloutWithTools(vLLMRollout):
                         sampling_params=self.sampling_params,
                         use_tqdm=False
                     )
-                # ========== Entropy Variation Monitoring ==========
+                # Track entropy changes relative to each rollout's initial generation.
                 vocab_size = len(self.tokenizer.get_vocab())
                 entropy_norm_factor = math.log(vocab_size)
                 current_entropy_dict = {}
@@ -303,7 +303,6 @@ class vLLMRolloutWithTools(vLLMRollout):
                     current_entropy_dict[out_idx] = entropy
                     if out_idx not in self.initial_entropy_dict:
                         self.initial_entropy_dict[out_idx] = entropy
-                # ============================
 
                 tool_requests: Dict[str, List[Dict]] = {tag: [] for tag in self.tools}
                 next_active_indices = []
@@ -325,7 +324,6 @@ class vLLMRolloutWithTools(vLLMRollout):
 
                     is_tool_call = finish_reason == 'stop' and stop_reason in self.stop_sequences
                     
-                    # Debug information
                     decoded_text = self.tokenizer.decode(generated_tokens, skip_special_tokens=True)
                     logger.debug(f"  Sample {out_idx} output:")
                     logger.debug(f"  Token IDs: {generated_tokens}")
@@ -465,7 +463,7 @@ class vLLMRolloutWithTools(vLLMRollout):
                         if branches_per_idx <= 0:
                             break
                         for _ in range(branches_per_idx):
-                            # ==== Entropy-based Adaptive Beaming ====
+                            # Increase branching probability when entropy rises.
                             
                             entropy_now = current_entropy_dict.get(source_idx, 0.0)
                             entropy_init = self.initial_entropy_dict.get(source_idx, 0.0)
@@ -475,7 +473,6 @@ class vLLMRolloutWithTools(vLLMRollout):
                             prob = max(0.0, min(1.0, prob))
                             if prob > self.branch_probability: 
                                 continue
-                            # ==== END ====
                             new_inputs.append(curr_inputs[source_idx].copy())
                             new_init_inputs.append(init_inputs[source_idx].copy())
                             new_result_masks.append(result_masks[source_idx].copy())

@@ -93,8 +93,12 @@ class TaskRunner:
 
         from verl.trainer.ppo.ray_trainer import ResourcePoolManager, Role
 
+        crpo_enabled = config.actor_rollout_ref.actor.get("policy_loss", {}).get("loss_mode", "vanilla") == "crpo"
+        if crpo_enabled and config.actor_rollout_ref.actor.strategy not in ["fsdp", "fsdp2"]:
+            raise ValueError("CRPO requires the FSDP actor implementation.")
+        actor_role = Role.ActorRolloutRef if crpo_enabled else Role.ActorRollout
         role_worker_mapping = {
-            Role.ActorRollout: ray.remote(actor_rollout_cls),
+            actor_role: ray.remote(actor_rollout_cls),
             Role.Critic: ray.remote(CriticWorker),
         }
 
@@ -103,7 +107,7 @@ class TaskRunner:
             global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
         }
         mapping = {
-            Role.ActorRollout: global_pool_id,
+            actor_role: global_pool_id,
             Role.Critic: global_pool_id,
         }
 

@@ -73,25 +73,20 @@ def _fix_sqrt(string):
 def _strip_string(string):
     # linebreaks  
     string = string.replace("\n", "")
-    #print(string)
 
     # remove inverse spaces
     string = string.replace("\\!", "")
-    #print(string)
 
     # replace \\ with \
     string = string.replace("\\\\", "\\")
-    #print(string)
 
     # replace tfrac and dfrac with frac
     string = string.replace("tfrac", "frac")
     string = string.replace("dfrac", "frac")
-    #print(string)
 
     # remove \left and \right
     string = string.replace("\\left", "")
     string = string.replace("\\right", "")
-    #print(string)
     
     # Remove circ (degrees)
     string = string.replace("^{\\circ}", "")
@@ -116,7 +111,7 @@ def _strip_string(string):
     if string[0] == ".":
         string = "0" + string
 
-    # to consider: get rid of e.g. "k = " or "q = " at beginning
+    # Remove short assignment prefixes such as "k = " or "q = ".
     if len(string.split("=")) == 2:
         if len(string.split("=")[0]) <= 2:
             string = string.split("=")[1]

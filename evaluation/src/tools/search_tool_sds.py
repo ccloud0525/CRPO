@@ -219,7 +219,6 @@ class BingSearchToolSDS(BingSearchTool):
                 jina_headers = {
                     'Authorization': f'Bearer {jina_api_key}',
                     'X-Return-Format': 'markdown',
-                    # 'X-With-Links-Summary': 'true'
                 }
                 response = requests.get(f'https://r.jina.ai/{url}', headers=jina_headers).text
                 # Remove URLs

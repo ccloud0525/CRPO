@@ -569,7 +569,6 @@ class MegatronModelMerger(BaseModelMerger):
         ref_state_dict = load_file(Path(self.config.test_hf_dir) / "model.safetensors")
 
         for name, loaded_weight in state_dict.items():
-            # name = self._replace_name(original_name, self.params_mapping)
             if not name or name.endswith(".bias") and name not in ref_state_dict:
                 continue
             if "rotary_emb.inv_freq" in name:

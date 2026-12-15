@@ -15,8 +15,6 @@ logger = logging.getLogger(__name__)
 # and the value is the path to the agent class.
 AGENT_REGISTRY = {
     "tool_agent": "verl.workers.agent.tool_agent.ToolAgent",
-    # Future agents can be registered here, for example:
-    # "react_agent": "verl.workers.agent.react_agent.ReactAgent",
 }
 
 

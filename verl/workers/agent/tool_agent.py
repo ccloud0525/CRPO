@@ -183,7 +183,7 @@ class ToolAgent(BaseAgent):
             # If all episodes are done, return the final dones state.
             return self.dones
 
-        # --- 1. Generate with vLLM ---
+        # Generate with vLLM
         max_tokens = max(1, max(self.max_len - (len(self.curr_inputs[i]) - self.prompts_len[i]) for i in self.active_indices))
 
         current_sampling_params = deepcopy(self.sampling_params)
@@ -210,7 +210,7 @@ class ToolAgent(BaseAgent):
             use_tqdm=False
         )
 
-        # --- 2. Process outputs and prepare tool calls ---
+        # Process outputs and prepare tool calls
         tool_requests = {tag: [] for tag in self.tool_executor.tools}
         next_active_indices = []
 
@@ -241,7 +241,7 @@ class ToolAgent(BaseAgent):
                     next_active_indices.append(out_idx)
             # If 'stop' due to EOS, or any other case, it's finished and not added to next_active_indices.
 
-        # --- 3. Execute tools and broadcast results ---
+        # Execute tools and broadcast results
         broadcast_data = {}
         if self.tp_rank == 0:
             tool_results_for_broadcast = []
@@ -287,7 +287,7 @@ class ToolAgent(BaseAgent):
             self.curr_inputs[idx].extend(result_tokens)
             self.result_masks[idx].extend([0] * len(result_tokens))
 
-        # --- 4. Update state and prepare outputs ---
+        # Update state and prepare outputs
         # Final check on active indices based on length after tool results are added
         final_active_indices = []
         for idx in next_active_indices:
@@ -300,7 +300,7 @@ class ToolAgent(BaseAgent):
         for idx in newly_finished_indices:
             self.dones[idx] = True
 
-        # --- 5. Beam Branching ---
+        # Beam Branching
         num_samples = self.sampling_params.n
         new_inputs, new_init_inputs, new_result_masks, new_call_counters_list, new_sample_origins = [], [], [], [], []
 

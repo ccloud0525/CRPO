@@ -1,282 +1,146 @@
 import re
-import sys
 import string
-from typing import Union, List, Dict, Any, Optional, Tuple
 from collections import Counter
-from transformers import AutoTokenizer
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+_TAGS = re.compile(r"</?(?:think|answer|search|python|result)>")
+
+
+def _validate_format(text: str, allowed_tools: set[str]) -> Tuple[bool, str]:
+    """Validate paired reasoning, tool/result, and final-answer blocks."""
+    stack = []
+    pending_tool = None
+    thought = False
+    answered = False
+    for match in _TAGS.finditer(text):
+        token = match.group()
+        tag = token.strip("</>")
+        closing = token.startswith("</")
+        # Tool observations are opaque context and may quote trajectory tags.
+        if stack and stack[-1] == "result" and token != "</result>":
+            continue
+        if closing:
+            if not stack or stack[-1] != tag:
+                return False, f"{token} has no matching opening tag"
+            stack.pop()
+            if tag in allowed_tools:
+                pending_tool = tag
+            elif tag == "result":
+                pending_tool = None
+            elif tag == "think":
+                thought = True
+            elif tag == "answer":
+                answered = True
+            continue
+        if answered:
+            return False, "<answer> must be the final block"
+        if tag in {"search", "python"} and tag not in allowed_tools:
+            return False, f"<{tag}> is not an allowed tool"
+        if pending_tool is not None and tag != "result":
+            return False, f"{pending_tool}/result tags are incomplete"
+        if tag == "result":
+            if pending_tool is None:
+                return False, "<result> must follow a tool call"
+            if stack not in ([], ["think"]):
+                return False, "tool/result tags are nested in the wrong order"
+        elif tag in allowed_tools:
+            if stack not in ([], ["think"]):
+                return False, "tool tags are nested in the wrong order"
+        elif tag == "think":
+            if stack:
+                return False, "<think> tags must not be nested"
+        elif tag == "answer":
+            if stack or not thought:
+                return False, "<answer> must follow a completed <think> block"
+        stack.append(tag)
+    if stack or pending_tool is not None:
+        return False, "reasoning or tool/result tags are incomplete"
+    if not thought:
+        return False, "<think> or </think> not found"
+    if not answered:
+        return False, "<answer> or </answer> not found"
+    answer = extract_answer(text)
+    boxed = last_boxed_only_string(answer)
+    if boxed is None or not boxed.startswith("\\boxed{"):
+        return False, "answer is missing \\boxed{} format"
+    return True, "format is correct"
 
 
 def validate_format(text: str) -> Tuple[bool, str]:
-    """
-    Validate if the text follows the required format with paired tags.
-    
-    Args:
-        text: The text to validate
-        
-    Returns:
-        tuple: (is_valid, reason)
-    """
-    # Check if <think></think>, <answer></answer> is paired
-    if text.count('<think>') != text.count('</think>'):
-        return False, "<think> </think> not paired"
-
-    if text.count('<think>') == 0 or text.count('</think>') == 0:
-        return False, "<think> or </think> not found"
-
-    if text.count('<answer>') != 1 or text.count('</answer>') != 1:
-        return False, "<answer> or </answer> not found"
-
-    # Check the order of search/result
-    current_pos = 0
-    while True:
-        search_pos = text.find('<search>', current_pos)
-        if search_pos == -1:
-            break
-
-        result_pos = text.find('<result>', search_pos)
-        search_end_pos = text.find('</search>', search_pos)
-        result_end_pos = text.find('</result>', result_pos)
-
-        if -1 in (result_pos, search_end_pos, result_end_pos):
-            return False, "search/result tags are incomplete"
-
-        if not (search_pos < search_end_pos < result_pos < result_end_pos):
-            return False, "search/result tags are nested in the wrong order"
-
-        current_pos = result_end_pos
-
-    # Check the order of python/result
-    current_pos = 0
-    while True:
-        python_pos = text.find('<python>', current_pos)
-        if python_pos == -1:
-            break
-
-        result_pos = text.find('<result>', python_pos)
-        python_end_pos = text.find('</python>', python_pos)
-        result_end_pos = text.find('</result>', result_pos)
-
-        if -1 in (result_pos, python_end_pos, result_end_pos):
-            return False, "python/result tags are incomplete"
-
-        if not (python_pos < python_end_pos < result_pos < result_end_pos):
-            return False, "python/result tags are nested in the wrong order"
-
-        current_pos = result_end_pos
-
-    # Check if \boxed{} is in the answer
-    answer_start = text.find('<answer>')
-    answer_end = text.find('</answer>')
-    if answer_start > answer_end:
-        return False, "<answer> must be before </answer>"
-    answer_content = text[answer_start:answer_end]
-    if '\\boxed{' not in answer_content or '}' not in answer_content:
-        return False, "answer is missing \\boxed{} format"
-
-    return True, "format is correct"
+    """Validate a trajectory containing search and/or Python tool calls."""
+    return _validate_format(text, {"search", "python"})
 
 
 def validate_format_python(text: str) -> Tuple[bool, str]:
-    """
-    Validate if the text follows the required format for Python with paired tags.
-    
-    Args:
-        text: The text to validate
-        
-    Returns:
-        tuple: (is_valid, reason)
-    """
-    # Check if <think></think>, <answer></answer> is paired
-    if text.count('<think>') != text.count('</think>'):
-        return False, "<think> </think> not paired"
-
-    if text.count('<think>') == 0 or text.count('</think>') == 0:
-        return False, "<think> or </think> not found"
-
-    if text.count('<answer>') != 1 or text.count('</answer>') != 1:
-        return False, "<answer> or </answer> not found"
-
-    # Check the order of search/result
-    current_pos = 0
-    while True:
-        search_pos = text.find('<python>', current_pos)
-        if search_pos == -1:
-            break
-
-        result_pos = text.find('<result>', search_pos)
-        search_end_pos = text.find('</python>', search_pos)
-        result_end_pos = text.find('</result>', result_pos)
-
-        if -1 in (result_pos, search_end_pos, result_end_pos):
-            return False, "python/result tags are incomplete"
-
-        if not (search_pos < search_end_pos < result_pos < result_end_pos):
-            return False, "python/result tags are nested in the wrong order"
-
-        current_pos = result_end_pos
-
-    # Check if \boxed{} is in the answer
-    answer_start = text.find('<answer>')
-    answer_end = text.find('</answer>')
-    if answer_start > answer_end:
-        return False, "<answer> must be before </answer>"
-    answer_content = text[answer_start:answer_end]
-    if '\\boxed{' not in answer_content or '}' not in answer_content:
-        return False, "answer is missing \\boxed{} format"
-
-    return True, "format is correct"
+    """Validate a trajectory restricted to Python tool calls."""
+    return _validate_format(text, {"python"})
 
 
 def extract_answer(text: str) -> Optional[str]:
-    """
-    Extract answer content from the text within <answer> tags.
-    
-    Args:
-        text: The text to extract answer from
-        
-    Returns:
-        Optional[str]: The extracted answer or None if no match
-    """
-    text = text.strip()
-
-    pattern = r"<answer>(.*?)</answer>"
-    match = re.search(pattern, text, re.DOTALL)
-    if not match:
+    """Extract the content of the final-answer block."""
+    start = text.rfind("<answer>")
+    if start == -1:
         return None
-
-    return match.group(1)
+    start += len("<answer>")
+    end = text.find("</answer>", start)
+    return text[start:end] if end != -1 else None
 
 
 def remove_boxed(s: str) -> str:
-    """
-    Remove the LaTeX \boxed{} wrapper from the string.
-    
-    Args:
-        s: String potentially containing \boxed{}
-        
-    Returns:
-        str: String with \boxed{} removed
-    """
-    if "\\boxed " in s:
-        left = "\\boxed "
-        assert s[:len(left)] == left
-        return s[len(left):]
-
-    left = "\\boxed{"
-
-    assert s[:len(left)] == left
-    assert s[-1] == "}"
-
-    return s[len(left):-1]
+    """Remove a complete LaTeX box wrapper."""
+    if s.startswith("\\boxed "):
+        return s[len("\\boxed "):]
+    for prefix in ("\\boxed{", "\\fbox{"):
+        if s.startswith(prefix) and s.endswith("}"):
+            return s[len(prefix):-1]
+    raise ValueError("Expected a complete LaTeX box")
 
 
-def last_boxed_only_string(string: str) -> Optional[str]:
-    """
-    Extract the last \boxed{} content from the string.
-    
-    Args:
-        string: String to extract \boxed{} from
-        
-    Returns:
-        Optional[str]: The extracted \boxed{} content or None if not found
-    """
-    idx = string.rfind("\\boxed")
-    if "\\boxed " in string:
-        return "\\boxed " + string.split("\\boxed ")[-1].split("$")[0]
-    if idx < 0:
-        idx = string.rfind("\\fbox")
-        if idx < 0:
-            return None
-
-    i = idx
-    right_brace_idx = None
-    num_left_braces_open = 0
-    while i < len(string):
-        if string[i] == "{":
-            num_left_braces_open += 1
-        if string[i] == "}":
-            num_left_braces_open -= 1
-            if num_left_braces_open == 0:
-                right_brace_idx = i
-                break
-        i += 1
-
-    if right_brace_idx is None:
-        retval = None
-    else:
-        retval = string[idx:right_brace_idx + 1]
-
-    return retval
+def last_boxed_only_string(text: str) -> Optional[str]:
+    """Extract the last LaTeX box, preserving nested braces."""
+    match = None
+    for candidate in re.finditer(r"\\(?:boxed|fbox)(?:\{| )", text):
+        match = candidate
+    if match is None:
+        return None
+    if match.group().endswith(" "):
+        return text[match.start():].split("$", 1)[0]
+    depth = 1
+    for i in range(match.end(), len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[match.start():i + 1]
+    return None
 
 
 def normalize_answer(s: str) -> str:
-    """
-    Normalize the answer string by removing articles, white spaces, punctuation and converting to lowercase.
-    
-    Args:
-        s: String to normalize
-        
-    Returns:
-        str: Normalized string
-    """
-    def remove_articles(text):
-        return re.sub(r"\b(a|an|the)\b", " ", text)
-
-    def white_space_fix(text):
-        return " ".join(text.split())
-
-    def remove_punc(text):
-        exclude = set(string.punctuation)
-        return "".join(ch for ch in text if ch not in exclude)
-
-    def lower(text):
-        return text.lower()
-
-    return white_space_fix(remove_articles(remove_punc(lower(s))))
+    """Apply the QA reward's lowercase, punctuation, article, and whitespace normalization."""
+    text = "".join(ch for ch in s.lower() if ch not in string.punctuation)
+    text = re.sub(r"\b(a|an|the)\b", " ", text)
+    return " ".join(text.split())
 
 
 def get_f1_score(prediction: str, ground_truths: Union[str, List[str]]) -> float:
-    """
-    Calculate F1 score between prediction and ground truths.
-    
-    Args:
-        prediction: The predicted answer
-        ground_truths: The ground truth answer(s)
-        
-    Returns:
-        float: F1 score
-    """
+    """Return the best normalized token F1 over all accepted answer aliases."""
     if isinstance(ground_truths, str):
         ground_truths = [ground_truths]
-
-    final_metric = {"f1": 0, "precision": 0, "recall": 0}
-
+    normalized_prediction = normalize_answer(prediction)
+    prediction_tokens = normalized_prediction.split()
+    prediction_counts = Counter(prediction_tokens)
+    best_f1 = 0.0
+    categorical_answers = {"yes", "no", "noanswer"}
     for ground_truth in ground_truths:
-        normalized_prediction = normalize_answer(prediction)
         normalized_ground_truth = normalize_answer(ground_truth)
-
-        if normalized_prediction in ["yes", "no", "noanswer"] and normalized_prediction != normalized_ground_truth:
+        if (normalized_prediction in categorical_answers or normalized_ground_truth in categorical_answers) and normalized_prediction != normalized_ground_truth:
             continue
-
-        if normalized_ground_truth in ["yes", "no", "noanswer"] and normalized_prediction != normalized_ground_truth:
-            continue
-
-        prediction_tokens = normalized_prediction.split()
         ground_truth_tokens = normalized_ground_truth.split()
-        common = Counter(prediction_tokens) & Counter(ground_truth_tokens)
-        num_same = sum(common.values())
-        if num_same == 0:
-            continue
-
-        precision = 1.0 * num_same / len(prediction_tokens)
-        recall = 1.0 * num_same / len(ground_truth_tokens)
-        f1 = (2 * precision * recall) / (precision + recall)
-
-        final_metric["precision"] = max(precision, final_metric["precision"])
-        final_metric["recall"] = max(recall, final_metric["recall"])
-        final_metric["f1"] = max(f1, final_metric["f1"])
-
-    return final_metric['f1']
+        num_same = sum((prediction_counts & Counter(ground_truth_tokens)).values())
+        if num_same:
+            best_f1 = max(best_f1, 2.0 * num_same / (len(prediction_tokens) + len(ground_truth_tokens)))
+    return best_f1
 
 
 # Markers written by python_tool.py into <result> when execution fails.
@@ -284,196 +148,84 @@ _PYTHON_ERROR_MARKERS = ("Traceback", "Error:", "Execution timeout", "Execution 
 
 
 def extract_tool_blocks(text: str) -> List[Tuple[str, str]]:
-    """
-    Extract (tool_type, result_content) pairs from a trajectory.
-
-    A tool call is a <python>/<search> block immediately followed by a
-    <result>...</result> block. Only the result content is needed for feedback.
-
-    Returns:
-        List of (tool_type, result_content) in order of appearance.
-    """
-    blocks: List[Tuple[str, str]] = []
+    """Extract tool types and their result contents in trajectory order."""
     pattern = re.compile(r"<(python|search)>.*?</\1>\s*<result>(.*?)</result>", re.DOTALL)
-    for match in pattern.finditer(text):
-        blocks.append((match.group(1), match.group(2).strip()))
-    return blocks
+    return [(match.group(1), match.group(2).strip()) for match in pattern.finditer(text)]
 
 
 def detect_python_error(result_content: str) -> bool:
-    """Return True if a <result> content looks like a python execution failure."""
+    """Return whether a Python result reports an execution failure."""
     return any(marker in result_content for marker in _PYTHON_ERROR_MARKERS)
 
 
-def format_python_error(
-    result_content: str,
-    max_trace_lines: int = 3,
-    max_line_chars: int = 200,
-    max_total_chars: int = 600,
-) -> str:
-    """
-    Render a compact, LeetCode-style header + trace tail for a failed python result.
-
-    Mirrors the feedback style in SDPO's code.py: classify the failure type and
-    show only the most informative tail of the traceback, with length guards so a
-    huge stderr cannot blow up the reprompt.
-    """
+def format_python_error(result_content: str, max_trace_lines: int = 3, max_line_chars: int = 200, max_total_chars: int = 600) -> str:
+    """Render a bounded failure header and traceback tail for teacher feedback."""
     content = result_content.strip()
-
-    # Classify failure type for a clear header (most specific first).
     if "Execution timeout" in content:
         return "Time Limit Exceeded: your code did not finish in time. Make it more efficient."
-    if "Execution exception" in content:
-        header = "Execution Error"
-    else:
-        header = "Runtime Error"
-
-    lines = [ln.rstrip() for ln in content.splitlines() if ln.strip()]
+    header = "Execution Error" if "Execution exception" in content else "Runtime Error"
+    lines = [line.rstrip() for line in content.splitlines() if line.strip()]
     if not lines:
         return f"{header}: execution failed."
-
-    tail = lines[-max_trace_lines:]
-    tail = [ln[:max_line_chars] + ("..." if len(ln) > max_line_chars else "") for ln in tail]
+    tail = [line[:max_line_chars] + ("..." if len(line) > max_line_chars else "") for line in lines[-max_trace_lines:]]
     rendered = "\n".join(tail)
     if len(rendered) > max_total_chars:
         rendered = rendered[:max_total_chars] + "..."
     return f"{header}:\n{rendered}"
 
 
-def build_wrong_answer_feedback(
-    response: str,
-    answer: str,
-    ground_truth: Any,
-    correctness_feedback: bool = False,
-) -> str:
-    """
-    Build process-level feedback for a well-formatted but wrong answer.
+def build_wrong_answer_feedback(response: str, answer: str, ground_truth: Any, correctness_feedback: bool = False) -> str:
+    """Prefer execution errors, missing tool use, then general reflection feedback.
 
-    Priority (mutually exclusive, most actionable first):
-      1. python execution error  -> point to the failing tool result
-      2. answered without any tool -> ask to use a tool first
-      3. generic reflection prompt (optionally revealing ground truth)
-
-    Note: search results are NOT judged by ground-truth containment, because
-    multi-hop trajectories legitimately retrieve intermediate (non-answer)
-    information at each step. Only structural signals are used for search.
+    Search results may contain intermediate evidence; they are not judged by
+    whether they contain the final answer.
     """
     blocks = extract_tool_blocks(response)
-
-    # 1. python execution error (report the last failing execution)
-    last_py_error = None
-    py_error_count = 0
-    for tool_type, result_content in blocks:
-        if tool_type == "python" and detect_python_error(result_content):
-            last_py_error = result_content
-            py_error_count += 1
-    if last_py_error is not None:
-        prefix = (
-            f"Your answer is incorrect. {py_error_count} of your python code executions failed. "
-            "The last failure was:\n"
-        )
+    python_errors = [content for tool, content in blocks if tool == "python" and detect_python_error(content)]
+    if python_errors:
         return (
-            prefix
-            + format_python_error(last_py_error)
+            f"Your answer is incorrect. {len(python_errors)} of your python code executions failed. The last failure was:\n"
+            + format_python_error(python_errors[-1])
             + "\nFix the code and recompute before answering."
         )
-
-    # 2. answered without using any tool
-    if len(blocks) == 0:
+    if not blocks:
         return (
             "Your answer is incorrect. You answered without using the search or python tool. "
             "Gather evidence or compute before giving the final answer."
         )
-
-    # 3. generic reflection prompt
     if correctness_feedback:
         return f"Your answer is incorrect. The correct answer is {ground_truth}."
     return "Your answer is incorrect. Please reflect on your reasoning and search process, and try again."
 
 
 def compute_score(data_source: str, solution_str: str, ground_truth: Any, extra_info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Score format (-1), answer F1, and the existing 0.1 multi-tool bonus.
+
+    ``success`` reports complete answer correctness independently of that bonus,
+    so partial-credit trajectories cannot become successful teacher examples.
     """
-    Compute reward score for a solution based on the ground truth.
-    
-    Args:
-        data_source: The data source identifier
-        solution_str: The solution string to evaluate
-        ground_truth: The ground truth answer(s)
-        extra_info: Optional additional information
-        
-    Returns:
-        Dict[str, Any]: A dictionary containing the score and additional information
-    """
-    
-    # 初始化统一的返回结构
-    result = {
-        "score": 0,
-        "reason": "",
-        "feedback": "",
-        "answer": "",
-        "f1_score": 0
-    }
-    
-    response = solution_str
-    valid_template, reason = validate_format(response)
-    
+    result = {"score": 0, "reason": "", "feedback": "", "answer": "", "f1_score": 0.0, "success": False}
+    valid_template, reason = validate_format(solution_str)
     if not valid_template:
-        print(f"--------------------------------bad format: {reason}--------------------------------\nsolution_str: {solution_str}, ground_truth: {ground_truth}")
-        result["score"] = -1
-        result["reason"] = f"bad format: {reason}"
-        result["feedback"] = f"Your answer had the wrong format. {reason}. The solution must follow the format: <think>...</think> <search>...</search> <result>...</result> <answer>\\boxed{{your_answer}}</answer>."
+        result.update(
+            score=-1,
+            reason=f"bad format: {reason}",
+            feedback=(
+                f"Your answer had the wrong format. {reason}. Use paired <think>...</think> blocks, "
+                "follow each <search> or <python> call with <result>...</result>, "
+                "and end with <answer>\\boxed{your_answer}</answer>."
+            ),
+        )
         return result
-    
-    # Remove EOS token if present
-    if extra_info is not None and "tokenizer" in extra_info and extra_info["tokenizer"].eos_token and response.endswith(extra_info["tokenizer"].eos_token):
-        response = response[:-len(extra_info["tokenizer"].eos_token)]
-    
-    answer_part = extract_answer(response)
-    if answer_part is None:
-        print(f"--------------------------------cannot extract answer--------------------------------\nsolution_str: {solution_str}, ground_truth: {ground_truth}")
-        result["score"] = -1
-        result["reason"] = "cannot extract answer"
-        result["feedback"] = "Your answer could not be extracted. Make sure to wrap your final answer within <answer>\\boxed{your_answer}</answer> tags."
-        return result
-    
-    try:
-        answer = remove_boxed(last_boxed_only_string(answer_part))
-        result["answer"] = answer
-    except Exception as e:
-        print(f"--------------------------------find box error: {e}--------------------------------\nsolution_str: {solution_str}, ground_truth: {ground_truth}")
-        result["score"] = -1
-        result["reason"] = f"find box error: {e}"
-        result["feedback"] = "Your answer had the wrong format. The final answer must be given in \\boxed{your_answer} format inside the <answer> tags."
-        return result
-    
+    answer = remove_boxed(last_boxed_only_string(extract_answer(solution_str)))
     f1_score = get_f1_score(answer, ground_truth)
-    result["f1_score"] = f1_score
-    print(f"f1_score: {f1_score}, answer: {answer}, ground_truth: {ground_truth}")
-    
-    # Bonus for using multiple tools correctly
-    if f1_score > 0 and "</search>" in response and "</python>" in response:
-        print(f"--------------------------------correct answer with multi tool call--------------------------------\nsolution_str: {solution_str}, ground_truth: {ground_truth}")
-        result["score"] = f1_score + 0.1
-        result["reason"] = f"correct answer and calling search and python at the same time, get score: {f1_score + 0.1}"
-    elif f1_score > 0:
-        print(f"--------------------------------correct answer--------------------------------\nsolution_str: {solution_str}, ground_truth: {ground_truth}")
-        result["score"] = f1_score
-        result["reason"] = f"correct answer, get f1 score: {f1_score}"
+    result.update(answer=answer, f1_score=f1_score, success=f1_score == 1.0)
+    if f1_score > 0:
+        multi_tool = {tool for tool, _ in extract_tool_blocks(solution_str)} == {"search", "python"}
+        result["score"] = f1_score + (0.1 if multi_tool else 0.0)
+        result["reason"] = f"correct answer, get f1 score: {f1_score}" + (" and multi-tool bonus: 0.1" if multi_tool else "")
     else:
-        print(f"--------------------------------wrong answer--------------------------------\nsolution_str: {solution_str}, ground_truth: {ground_truth}")
-        result["score"] = 0
         result["reason"] = f"wrong answer but good format: {answer}"
         correctness_feedback = bool(extra_info.get("correctness_feedback", False)) if extra_info else False
-        result["feedback"] = build_wrong_answer_feedback(response, answer, ground_truth, correctness_feedback)
-
+        result["feedback"] = build_wrong_answer_feedback(solution_str, answer, ground_truth, correctness_feedback)
     return result
-
-
-if __name__ == "__main__":
-    tokenizer = AutoTokenizer.from_pretrained("{path_of_your_model}/Qwen2.5-1.5B-Instruct")
-    response = "<|im_start|>system\nYou are a helpful assistant that can solve the given question step by step with the help of the wikipedia search tool and python interpreter tool. Given a question, you need to first think about the reasoning process in the mind and then provide the answer. During thinking, you can invoke the wikipedia search tool to search and python interpreter tool to calculate the math problem for fact information about specific topics if needed. The reasoning process and answer are enclosed within <think> </think> and <answer> </answer> tags respectively, and the search query and result are enclosed within <search> </search> and <result> </result> tags respectively. For example, <think> This is the reasoning process. </think> <search> search query here </search> <result> search result here </result> <think> This is the reasoning process. </think> <python> python code here </python> <result> python interpreter result here </result> <think> This is the reasoning process. </think> <answer> The final answer is \\[ \\boxed{answer here} \\] </answer>. In the last part of the answer, the final exact answer is enclosed within \\boxed{} with latex format.<|im_end|>\n<|im_start|>user\nIn each cell, a strip of length $100$ is worth a chip. You can change any $2$ neighboring chips and pay $1$ rouble, and you can also swap any $2$ chips for free, between which there are exactly $4$ chips. What is the smallest amount of rubles you can spend to rearrange the chips in reverse order?<|im_end|>\n<|im_start|>assistant\n<think> To solve the given problem, we will use both natural language reasoning and Python code. Let's break down the problem step-by-step.\n\n1. **Given Equations:**\n   \\[\n   \\log_{10}(\\sin x) + \\log_{10}(\\cos x) = -1\n   \\]\n   Using the properties of logarithms, we can combine the logs:\n   \\[\n   \\log_{10}(\\sin x \\cos x) = -1 \\implies \\sin x \\cos x = 10^{-1} = \\frac{1}{10}\n   \\]\n   Recall the double-angle identity for sine: \\(\\sin(2x) = 2 \\sin x \\cos x\\). So,\n   \\[\n   \\sin(2x) = 2 \\left(\\frac{1}{10}\\right) = \\frac{1}{5}\n   \\]\n\n2. **Second Given Equation:**\n   \\[\n   \\log_{10}(\\sin x + \\cos x) = \\frac{1}{2}(\\log_{10}(n) - 1)\n   \\]\n   We can rewrite the right-hand side using properties of logarithms:\n   \\[\n   \\log_{10}(\\sin x + \\cos x) = \\frac{1}{2}\\log_{10}(n) - \\frac{1}{2} = \\log_{10}(n^{1\/2}) - \\log_{10}(10^{1\/2}) = \\log_{10}\\left(\\frac{\\sqrt{n}}{\\sqrt{10}}\\right)\n   \\]\n   This implies:\n   \\[\n   \\sin x + \\cos x = \\frac{\\sqrt{n}}{\\sqrt{10}}\n   \\]\n   Squaring both sides, we get:\n   \\[\n   (\\sin x + \\cos x)^2 = \\frac{n}{10}\n   \\]\n   Expanding the left side:\n   \\[\n   \\sin^2 x + \\cos^2 x + 2 \\sin x \\cos x = \\frac{n}{10}\n   \\]\n   Using the Pythagorean identity \\(\\sin^2 x + \\cos^2 x = 1\\) and the earlier result \\(\\sin x \\cos x = \\frac{1}{10}\\):\n   \\[\n   1 + 2 \\left(\\frac{1}{10}\\right) = \\frac{n}{10} \\implies 1 + \\frac{1}{5} = \\frac{n}{10} \\implies \\frac{6}{5} = \\frac{n}{10} \\implies n = 12\n   \\]\n\nNow, let's verify this with Python code to ensure the result is accurate.\n </think><python>\nimport math\r\nfrom sympy import symbols, Eq, solve, log, sin, cos\r\n\r\n# Define the variable\r\nx = symbols('x')\r\n\r\n# First equation: log10(sin(x)) + log10(cos(x)) = -1\r\neq1 = Eq(log(sin(x), 10) + log(cos(x), 10), -1)\r\n\r\n# Solve for sin(x) * cos(x)\r\nsin_x_cos_x = solve(eq1, sin(x) * cos(x))[0]\r\nsin_x_cos_x = sin_x_cos_x.simplify()\r\n\r\n# We know sin(x) * cos(x) = 1\/10\r\nsin_x_cos_x_value = 1 \/ 10\r\n\r\n# Second equation: log10(sin(x) + cos(x)) = 1\/2 * (log10(n) - 1)\r\nn = symbols('n')\r\neq2 = Eq(log(sin(x) + cos(x), 10), (1\/2) * (log(n, 10) - 1))\r\n\r\n# We know (sin(x) + cos(x))^2 = 1 + 2 * sin(x) * cos(x) = 1 + 2 * (1\/10) = 6\/5\r\nsin_x_plus_cos_x_squared = 6 \/ 5\r\nsin_x_plus_cos_x = math.sqrt(sin_x_plus_cos_x_squared)\r\n\r\n# Substitute sin(x) + cos(x) into the second equation\r\nlhs = log(sin_x_plus_cos_x, 10)\r\nrhs = (1\/2) * (log(n, 10) - 1)\r\n\r\n# Solve for n\r\nn_value = solve(Eq(lhs, rhs), n)[0]\r\nprint(n_value)\n</python><result>\n\n12.0000000000000\n</result><search> query </search><result> result </result><answer>The value of \\( n \\) is \\(\\boxed{12}\\). The calculations and the verification using Python both confirm that the final answer is indeed \\( n = 12 \\).</answer><|im_end|>"
-
-    answer = "12"
-    extra_info = {"tokenizer": tokenizer}
-    res = compute_score("test_data_source", response, answer, extra_info)
-    print(res)

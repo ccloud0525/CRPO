@@ -1,6 +1,8 @@
 #!/bin/bash
-source < /path/to/your/conda >/bin/activate
-conda activate < your env name >
+CONDA_PATH="${CONDA_PATH:-/path/to/conda}"
+CONDA_ENV="${CONDA_ENV:-crpo}"
+source "$CONDA_PATH/etc/profile.d/conda.sh" || exit $?
+conda activate "$CONDA_ENV" || exit $?
 
 
 export CUDA_VISIBLE_DEVICES=0,1,2,3

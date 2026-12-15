@@ -46,6 +46,8 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             Pre-/post-processing artifact handler.
         checkpoint_contents (list[str], optional):
             Components to include; must contain 'model', 'optimizer', 'extra'.
+        teacher_model (torch.nn.Module, optional):
+            EMA teacher whose sharded state must resume with the actor.
     """
 
     def __init__(
@@ -55,6 +57,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         lr_scheduler: torch.optim.lr_scheduler.LRScheduler,
         processing_class: Union[PreTrainedTokenizer, ProcessorMixin] = None,
         checkpoint_contents: Optional[list] = None,
+        teacher_model: Optional[torch.nn.Module] = None,
         **kwargs,
     ):
         if checkpoint_contents is None:
@@ -72,6 +75,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             processing_class=processing_class,
             checkpoint_contents=checkpoint_contents,
         )
+        self.teacher_model = teacher_model
 
     def load_checkpoint(self, local_path: str, hdfs_path: str = None, del_local_after_load=False):
         """
@@ -101,6 +105,8 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         model_state_dict = torch.load(local_model_path, weights_only=False)
         optimizer_state_dict = torch.load(local_optim_path, weights_only=False)
         extra_state_dict = torch.load(local_extra_state_path, weights_only=False)
+        if self.teacher_model is not None and "teacher" not in extra_state_dict:
+            raise ValueError("This checkpoint has no EMA teacher state. Resume from a CRPO checkpoint containing the teacher, or start a new run from the exported actor model.")
 
         if del_local_after_load:
             try:
@@ -118,6 +124,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             self.model.load_state_dict(model_state_dict)
             if self.optimizer is not None:
                 self.optimizer.load_state_dict(optimizer_state_dict)
+        if self.teacher_model is not None:
+            with get_fsdp_state_ctx(self.teacher_model, StateDictType.SHARDED_STATE_DICT, state_dict_cfg, optim_cfg):
+                self.teacher_model.load_state_dict(extra_state_dict["teacher"])
         # recover random state
         if "rng" in extra_state_dict:
             # 'rng' may not exist for backward compatibility
@@ -173,6 +182,9 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                     "lr_scheduler": lr_scheduler_state_dict,
                     "rng": self.get_rng_state(),
                 }
+                if self.teacher_model is not None:
+                    with get_fsdp_state_ctx(self.teacher_model, StateDictType.SHARDED_STATE_DICT, state_dict_cfg, optim_cfg):
+                        extra_state_dict["teacher"] = self.teacher_model.state_dict()
                 model_path = os.path.join(local_path, f"model_world_size_{self.world_size}_rank_{self.rank}.pt")
                 optim_path = os.path.join(local_path, f"optim_world_size_{self.world_size}_rank_{self.rank}.pt")
                 extra_path = os.path.join(local_path, f"extra_state_world_size_{self.world_size}_rank_{self.rank}.pt")
@@ -181,7 +193,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 print(f"[rank-{self.rank}]: Saving optim to {os.path.abspath(optim_path)}")
                 print(f"[rank-{self.rank}]: Saving extra_state to {os.path.abspath(extra_path)}")
                 torch.save(model_state_dict, model_path)
-                torch.save(optimizer_state_dict, optim_path)  # TODO: address optimizer is None
+                torch.save(optimizer_state_dict, optim_path)
                 torch.save(extra_state_dict, extra_path)
 
         if self.rank == 0:

@@ -13,7 +13,7 @@ data:
   return_raw_chat: True
   return_full_prompt: False
   shuffle: True
-  filter_overlong_prompts: False # for large-scale dataset, filtering overlong prompts could be timeconsuming. You cat set the filter_overlong_prompts_workers to use multiprocessing to speed up.
+  filter_overlong_prompts: False # Increase filter_overlong_prompts_workers to filter in parallel.
   filter_overlong_prompts_workers: 1
   truncation: error
   image_key: images
@@ -47,7 +47,7 @@ actor_rollout_ref:
     use_dynamic_bsz: False
     ppo_max_token_len_per_gpu: 16384 # n * ${data.max_prompt_length} + ${data.max_response_length}
     grad_clip: 1.0
-    # pg_losses2 = -advantages * torch.clamp(ratio, 1 - cliprange_low, 1 + cliprange_high)
+    # Clip the importance ratio between 1 - clip_ratio_low and 1 + clip_ratio_high.
     clip_ratio: 0.2 # default value if clip_ratio_low and clip_ratio_high are not specified
     clip_ratio_low: 0.2
     clip_ratio_high: 0.2
@@ -74,7 +74,6 @@ actor_rollout_ref:
       weight_decay: 0.01
     fsdp_config:
       wrap_policy:
-        # transformer_layer_cls_to_wrap: None
         min_num_params: 0
       param_offload: False
       optimizer_offload: False
@@ -82,9 +81,7 @@ actor_rollout_ref:
       reshard_after_forward: True # only for fsdp2, [True, False, int between 1 and fsdp_size]
       fsdp_size: -1
 
-    # =========================================================================
     # CRPO-specific configuration
-    # =========================================================================
     policy_loss:
       loss_mode: crpo
       clip_cov_ratio: 0.0002
@@ -94,22 +91,19 @@ actor_rollout_ref:
       ppo_kl_coef: 0.1
 
     crpo:
-      entropy_deviation_threshold: 0.2
-      temperature: 0.8
-      alpha: 1.0
-      full_logit_distillation: true
+      entropy_deviation_threshold: 0.3
+      temperature: 1.0
       distillation_topk: 100
       distillation_add_tail: true
       teacher_regularization: ema
-      teacher_update_rate: 0.05
+      teacher_update_rate: 0.1
       combine_grpo: false
       crpo_weight: 5.0
       grpo_weight: 1.0
       grpo_clip_ratio: 0.2
-      grpo_clip_ratio_c: 3.0
 
     self_distillation:
-      success_reward_threshold: 0.5
+      success_reward_threshold: 1.0
       max_reprompt_len: 10240
       reprompt_truncation: right
       dont_reprompt_on_self_success: True
@@ -137,7 +131,6 @@ actor_rollout_ref:
       param_offload: False
       reshard_after_forward: True # only for fsdp2, [True, False, int between 1 and fsdp_size]
       wrap_policy:
-        # transformer_layer_cls_to_wrap: None
         min_num_params: 0
     use_torch_compile: ${actor_rollout_ref.actor.use_torch_compile}
     log_prob_micro_batch_size: null # will be deprecated, use log_prob_micro_batch_size_per_gpu
@@ -177,9 +170,9 @@ actor_rollout_ref:
     do_sample: True
     # number of responses (i.e. num sample times)
     n: 1 # > 1 for grpo
-    initial_rollouts: 1  # for experiment
-    beam_size: 1. # for experiment
-    branch_probability: 0.5 # for experiment
+    initial_rollouts: 1
+    beam_size: 1.
+    branch_probability: 0.5
     entropy_weight: 0.5
     engine_kwargs: # inference engine parameters
       vllm:
@@ -214,9 +207,11 @@ actor_rollout_ref:
         search:
           class_path: verl.workers.agent.tools.search_tool.BingSearchTool
           params:
+            api_key: ${oc.env:BRIGHTDATA_API_KEY}
+            zone: ${oc.env:BRIGHTDATA_ZONE}
+            location: us
             max_results: 10
             result_length: 1000
-            max_requests_per_minute: 60
             cache_file: search_cache/search_cache.json
 
 critic:
@@ -245,7 +240,6 @@ critic:
       offload_policy: False # only for fsdp2, offload param\grad\optimizer during train
       reshard_after_forward: True # only for fsdp2, [True, False, int between 1 and fsdp_size]
       wrap_policy:
-        # transformer_layer_cls_to_wrap: None
         min_num_params: 0
       fsdp_size: -1
     lora_rank: 0  # Set to positive value to enable LoRA (e.g., 32)

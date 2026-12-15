@@ -20,8 +20,7 @@ implement PPO
 
 import math
 from collections import defaultdict
-from enum import Enum
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 import numpy as np
 import torch
@@ -113,7 +112,7 @@ def compute_gae_advantage_return(
     return advantages, returns
 
 
-# NOTE(sgm): this implementation only consider outcome supervision, where the reward is a scalar.
+# Outcome supervision supplies one scalar reward per rollout.
 def compute_grpo_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,
@@ -539,8 +538,6 @@ def agg_loss(loss_mat: torch.Tensor, loss_mask: torch.Tensor, loss_agg_mode: str
         loss = torch.sum(seq_losses) / loss_mask.shape[-1]  # The divisor
         # (loss_mask.shape[-1]) should ideally be constant
         # throughout training to well-replicate the DrGRPO paper.
-        # TODO: Perhaps add user-defined normalizer argument to
-        # agg_loss to ensure divisor stays constant throughout.
     else:
         raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
 
@@ -778,103 +775,41 @@ def compute_pf_ppo_reweight_data(
 
 
 def compute_crpo_token_stats(
-    crpo_config: Any,
     student_log_probs: torch.Tensor,
     teacher_log_probs: torch.Tensor,
-    student_topk_log_probs: Optional[torch.Tensor] = None,
-    teacher_topk_log_probs: Optional[torch.Tensor] = None,
-    student_all_log_probs: Optional[torch.Tensor] = None,
-    teacher_all_log_probs: Optional[torch.Tensor] = None,
+    add_tail: bool = True,
 ) -> tuple:
-    """Per-token quantities of CRPO: the KL behind the similarity sim = -KL, and both predictive entropies.
+    """Reverse KL and predictive entropies on a shared vocabulary support.
 
-    Args:
-        crpo_config: dict-like config with alpha, full_logit_distillation, distillation_topk, distillation_add_tail
-        student_log_probs: (bs, seq_len) per-token log probs of the student
-        teacher_log_probs: (bs, seq_len) per-token log probs of the teacher, detached
-        student_topk_log_probs: (bs, seq_len, k) student log probs on its own top-k tokens
-        teacher_topk_log_probs: (bs, seq_len, k) teacher log probs gathered at the student's top-k tokens
-        student_all_log_probs: (bs, seq_len, vocab) full student distribution
-        teacher_all_log_probs: (bs, seq_len, vocab) full teacher distribution
-
-    Returns:
-        kl: (bs, seq_len), differentiable w.r.t. the student inputs
-        student_entropy: (bs, seq_len), detached
-        teacher_entropy: (bs, seq_len), detached
+    Inputs contain log probabilities on the student's top-K tokens, with the
+    teacher evaluated at those same token indices. ``add_tail`` folds the
+    remaining mass into one symbol; otherwise both distributions are normalized
+    on the supplied support. Full-vocabulary inputs are also supported.
+    The teacher and the entropy judger are always stop-gradient.
     """
-    eps = 1e-8
-    alpha = crpo_config.get("alpha", 1.0)
-    full_logit = crpo_config.get("full_logit_distillation", True)
-    use_topk = full_logit and crpo_config.get("distillation_topk", None) is not None
-    distillation_add_tail = crpo_config.get("distillation_add_tail", True)
+    dtype = torch.promote_types(student_log_probs.dtype, torch.float32)
+    student_log_probs = student_log_probs.to(dtype)
+    teacher_log_probs = teacher_log_probs.detach().to(dtype)
 
-    def _compute_kl(p_log: torch.Tensor, q_log: torch.Tensor) -> torch.Tensor:
-        if p_log.dim() == 2:
-            if alpha == 1.0:
-                return q_log - p_log
-            elif alpha == 0.0:
-                return p_log - q_log
-            else:
-                return torch.abs(q_log - p_log)
-        if alpha == 0.0:
-            return F.kl_div(q_log, p_log, reduction="none", log_target=True).sum(-1)
-        elif alpha == 1.0:
-            return F.kl_div(p_log, q_log, reduction="none", log_target=True).sum(-1)
-        else:
-            alpha_t = torch.tensor(alpha, dtype=p_log.dtype, device=p_log.device)
-            mixture = torch.logsumexp(
-                torch.stack([q_log + torch.log(1 - alpha_t), p_log + torch.log(alpha_t)]), dim=0
-            )
-            kl_teacher = F.kl_div(mixture, p_log, reduction="none", log_target=True).sum(-1)
-            kl_student = F.kl_div(mixture, q_log, reduction="none", log_target=True).sum(-1)
-            return torch.lerp(kl_student, kl_teacher, alpha_t)
+    def distribution(log_probs):
+        log_mass = torch.logsumexp(log_probs, dim=-1, keepdim=True)
+        if not add_tail:
+            return log_probs - log_mass
+        # A saturated top-K distribution can have zero tail mass. The tiny
+        # floor keeps log and its gradient finite without adding visible mass.
+        tail = (-torch.expm1(log_mass)).clamp_min(torch.finfo(dtype).tiny)
+        return torch.cat((log_probs, tail.log()), dim=-1)
 
-    def _compute_entropy(log_probs: torch.Tensor) -> torch.Tensor:
-        """Compute entropy from log probabilities.
-
-        Args:
-            log_probs: if 2D (bs, seq_len), these are per-token scalar log probs (single action);
-                       if 3D (bs, seq_len, vocab), these are full distributions.
-        Returns:
-            entropy: (bs, seq_len)
-        """
-        if log_probs.dim() == 2:
-            probs = torch.exp(log_probs)
-            return -probs * log_probs - (1 - probs) * torch.log1p(-probs + eps)
-        probs = torch.exp(log_probs)
-        return -(probs * log_probs).sum(-1)
-
-    if use_topk:
-        assert student_topk_log_probs is not None and teacher_topk_log_probs is not None
-        if distillation_add_tail:
-            def add_tail(log_probs: torch.Tensor) -> torch.Tensor:
-                log_s = torch.logsumexp(log_probs, dim=-1, keepdim=True)
-                log_s = torch.clamp(log_s, max=-1e-7)
-                tail_log = torch.log(-torch.expm1(log_s))
-                return torch.cat([log_probs, tail_log], dim=-1)
-            student_norm = add_tail(student_topk_log_probs.detach())
-            teacher_norm = add_tail(teacher_topk_log_probs)
-        else:
-            def renorm(logp: torch.Tensor) -> torch.Tensor:
-                return logp - torch.logsumexp(logp, dim=-1, keepdim=True)
-            student_norm = renorm(student_topk_log_probs.detach())
-            teacher_norm = renorm(teacher_topk_log_probs)
-        kl_for_loss = _compute_kl(teacher_topk_log_probs, student_topk_log_probs)
-        student_entropy = _compute_entropy(student_norm).detach()
-        teacher_entropy = _compute_entropy(teacher_norm).detach()
-    elif full_logit and not use_topk:
-        assert student_all_log_probs is not None and teacher_all_log_probs is not None
-        kl_for_loss = _compute_kl(teacher_all_log_probs, student_all_log_probs)
-        student_entropy = _compute_entropy(student_all_log_probs.detach()).detach()
-        teacher_entropy = _compute_entropy(teacher_all_log_probs.detach()).detach()
-    else:
-        kl_for_loss = _compute_kl(teacher_log_probs, student_log_probs)
-        student_entropy = _compute_entropy(student_log_probs.detach()).detach()
-        teacher_entropy = _compute_entropy(teacher_log_probs.detach()).detach()
-
-    return kl_for_loss, student_entropy, teacher_entropy
+    student = distribution(student_log_probs)
+    teacher = distribution(teacher_log_probs)
+    kl = F.kl_div(teacher, student, reduction="none", log_target=True).sum(-1)
+    with torch.no_grad():
+        student_entropy = -(student.exp() * student).sum(-1)
+        teacher_entropy = -(teacher.exp() * teacher).sum(-1)
+    return kl, student_entropy, teacher_entropy
 
 
+@torch.no_grad()
 def compute_crpo_group_weights(
     kl: torch.Tensor,
     entropy_deviation: torch.Tensor,
@@ -882,33 +817,22 @@ def compute_crpo_group_weights(
     group_index: torch.Tensor,
     crpo_config: Any,
 ) -> tuple:
-    """Contrastive partition and InfoNCE loss of CRPO over complete rollout groups.
+    """Return d(sum_g L_g)/dKL for complete rollout groups and loss statistics.
 
-    Within every group g (all rollouts of one prompt), positions whose entropy deviation H_student - H_teacher
-    is at most the p-th quantile of the group (p = entropy_deviation_threshold) are positive, the rest are
-    negative, and with sim = -KL:
-
-        L_g = -(logsumexp_{P_g}(sim / tau) - logsumexp_{P_g + N_g}(sim / tau)) / |P_g|
-
-    The quantile and the denominator are group-level quantities, so all rollouts of a group must be passed in
-    the same call. The gradient w.r.t. KL is returned instead of a loss graph, so that sum(kl_grad * KL) can be
-    backpropagated over any split of the groups into micro-batches.
-
-    Args:
-        kl: (bs, seq_len) per-token KL, treated as a constant
-        entropy_deviation: (bs, seq_len) H_student - H_teacher
-        loss_mask: (bs, seq_len) valid positions
-        group_index: (bs,) integer group id for each sample
-        crpo_config: dict-like config with entropy_deviation_threshold, temperature
-
-    Returns:
-        kl_grad: (bs, seq_len) d(sum_g L_g) / d KL, zero outside loss_mask
-        stats: dict with loss_sum (sum_g L_g), num_groups (groups with a loss), num_positive, num_valid
+    Each prompt group uses all valid positions to select the bottom-p entropy
+    gaps as positives. Its loss is logsumexp(-KL/tau) over all positions minus
+    logsumexp(-KL/tau) over positives. There is no token-count normalization.
+    Detached coefficients allow an equivalent backward pass in micro-batches.
     """
-    entropy_deviation_threshold = crpo_config.get("entropy_deviation_threshold", 0.3)
-    temperature = crpo_config.get("temperature", 0.1)
+    proportion = crpo_config.get("entropy_deviation_threshold", 0.3)
+    temperature = crpo_config.get("temperature", 1.0)
+    if not 0.0 <= proportion <= 1.0:
+        raise ValueError("CRPO entropy_deviation_threshold must be in [0, 1].")
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError("CRPO temperature must be finite and positive.")
 
-    sim_scaled = -kl.detach().float() / temperature
+    dtype = torch.promote_types(kl.dtype, torch.float32)
+    sim_scaled = -kl.to(dtype) / temperature
     valid_mask = loss_mask > 0
     kl_grad = torch.zeros_like(sim_scaled)
     loss_sum = sim_scaled.new_zeros(())
@@ -917,27 +841,24 @@ def compute_crpo_group_weights(
     num_valid = 0
 
     for gid in torch.unique(group_index):
-        g_valid_mask = valid_mask & (group_index == gid).unsqueeze(-1)
-        n_valid = g_valid_mask.sum().item()
+        group_mask = valid_mask & (group_index == gid).unsqueeze(-1)
+        n_valid = group_mask.sum().item()
         if n_valid == 0:
             continue
-        num_valid += n_valid
-
-        group_threshold = torch.quantile(entropy_deviation[g_valid_mask].float(), entropy_deviation_threshold)
-        positive_mask = (entropy_deviation <= group_threshold) & g_valid_mask
-        n_positive = positive_mask.sum().item()
-        num_positive += n_positive
-        if n_positive == 0:
-            continue
-
-        log_denominator = torch.logsumexp(sim_scaled[g_valid_mask], dim=0)
-        log_numerator = torch.logsumexp(sim_scaled[positive_mask], dim=0)
-        loss_sum = loss_sum - (log_numerator - log_denominator) / n_positive
+        gaps = entropy_deviation[group_mask].to(dtype)
+        threshold = torch.quantile(gaps, proportion)
+        positive = gaps <= threshold
+        scores = sim_scaled[group_mask]
+        scores = scores - scores.max()
+        log_denominator = torch.logsumexp(scores, dim=0)
+        log_numerator = torch.logsumexp(scores[positive], dim=0)
+        loss_sum += log_denominator - log_numerator
+        weights = -torch.exp(scores - log_denominator)
+        weights[positive] += torch.exp(scores[positive] - log_numerator)
+        kl_grad[group_mask] = weights / temperature
         num_groups += 1
-
-        # dL_g/dsim_j = (softmax_all_j - softmax_P_j * [j in P]) / |P_g| on sim / tau, and sim = -KL
-        kl_grad[g_valid_mask] = -torch.exp(sim_scaled[g_valid_mask] - log_denominator) / (temperature * n_positive)
-        kl_grad[positive_mask] += torch.exp(sim_scaled[positive_mask] - log_numerator) / (temperature * n_positive)
+        num_positive += positive.sum().item()
+        num_valid += n_valid
 
     stats = {"loss_sum": loss_sum, "num_groups": num_groups, "num_positive": num_positive, "num_valid": num_valid}
     return kl_grad, stats
@@ -949,44 +870,25 @@ def compute_crpo_grpo_loss(
     advantages: torch.Tensor,
     response_mask: torch.Tensor,
     crpo_config: Any,
+    loss_agg_mode: str = "token-mean",
 ) -> tuple:
-    """Clipped GRPO policy-gradient term of CRPO* (combine_grpo=True).
+    """Clipped outcome-level objective in CRPO*, without a reference KL term."""
+    clip_ratio = crpo_config.get("grpo_clip_ratio", 0.2)
+    clip_low = crpo_config.get("grpo_clip_ratio_low", None)
+    clip_high = crpo_config.get("grpo_clip_ratio_high", None)
+    clip_low = clip_ratio if clip_low is None else clip_low
+    clip_high = clip_ratio if clip_high is None else clip_high
 
-    Args:
-        old_log_prob: (bs, seq_len) old policy log probs
-        log_prob: (bs, seq_len) current policy log probs
-        advantages: (bs, seq_len) advantage estimates
-        response_mask: (bs, seq_len) valid token mask
-        crpo_config: dict-like config with grpo_clip_ratio, grpo_clip_ratio_low/high, grpo_clip_ratio_c
-    """
-    metrics: dict = {}
-    grpo_clip_ratio = crpo_config.get("grpo_clip_ratio", 0.2)
-    grpo_clip_ratio_low = crpo_config.get("grpo_clip_ratio_low", None) or grpo_clip_ratio
-    grpo_clip_ratio_high = crpo_config.get("grpo_clip_ratio_high", None) or grpo_clip_ratio
-    grpo_clip_ratio_c = crpo_config.get("grpo_clip_ratio_c", 3.0)
-
-    negative_approx_kl = log_prob - old_log_prob
-    negative_approx_kl = torch.clamp(negative_approx_kl, min=-20.0, max=20.0)
-    ratio = torch.exp(negative_approx_kl)
-
-    pg_losses1 = -advantages * ratio
-    pg_losses2 = -advantages * torch.clamp(ratio, 1 - grpo_clip_ratio_low, 1 + grpo_clip_ratio_high)
-    clip_pg_losses1 = torch.maximum(pg_losses1, pg_losses2)
-
-    pg_losses3 = -advantages * grpo_clip_ratio_c
-    clip_pg_losses2 = torch.min(pg_losses3, clip_pg_losses1)
-
-    pg_losses = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
-
-    grpo_loss = verl_F.masked_mean(pg_losses, response_mask)
-
-    pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses1).float(), response_mask)
-    pg_clipfrac_lower = verl_F.masked_mean(
-        torch.gt(clip_pg_losses1, pg_losses3) * (advantages < 0).float(), response_mask
-    )
-    metrics["crpo/grpo_loss"] = grpo_loss.detach().item()
-    metrics["crpo/grpo_kl"] = verl_F.masked_mean(-negative_approx_kl, response_mask).detach().item()
-    metrics["crpo/grpo_clipfrac"] = pg_clipfrac.detach().item()
-    metrics["crpo/grpo_clipfrac_lower"] = pg_clipfrac_lower.detach().item()
-
+    log_ratio = log_prob - old_log_prob.detach()
+    ratio = log_ratio.exp()
+    advantages = advantages.detach()
+    unclipped = -advantages * ratio
+    clipped = -advantages * ratio.clamp(1 - clip_low, 1 + clip_high)
+    pg_losses = torch.maximum(unclipped, clipped)
+    grpo_loss = agg_loss(pg_losses, response_mask, loss_agg_mode)
+    metrics = {
+        "crpo/grpo_loss": grpo_loss.detach().item(),
+        "crpo/grpo_kl": verl_F.masked_mean(-log_ratio.detach(), response_mask).item(),
+        "crpo/grpo_clipfrac": verl_F.masked_mean((clipped > unclipped).float(), response_mask).item(),
+    }
     return grpo_loss, metrics

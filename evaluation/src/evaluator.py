@@ -15,7 +15,6 @@ from .metrics import (
     evaluate_qa_prediction
 )
 from .llm_evaluator_sds import LLMEvaluator
-# from .llm_evaluator import LLMEvaluator
 
 class Evaluator:
     def __init__(

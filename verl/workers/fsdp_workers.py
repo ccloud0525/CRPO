@@ -115,7 +115,6 @@ class ActorRolloutRefWorker(Worker):
 
         # build device mesh for FSDP
         world_size = torch.distributed.get_world_size()
-        # TODO(sgm): support FSDP hybrid shard for larger model
         self.device_mesh = create_device_mesh(world_size=world_size, fsdp_size=self.config.actor.fsdp_config.fsdp_size)
 
         # build device mesh for Ulysses Sequence Parallel
@@ -142,7 +141,6 @@ class ActorRolloutRefWorker(Worker):
             self._is_offload_param = self.config.actor.fsdp_config.get("param_offload", False)
             self._is_offload_optimizer = self.config.actor.fsdp_config.get("optimizer_offload", False)
         elif self._is_ref:
-            # TODO: it seems that manual offload is slowly than FSDP offload
             self._is_offload_param = self.config.ref.fsdp_config.get("param_offload", False)
 
         # normalize config
@@ -196,7 +194,6 @@ class ActorRolloutRefWorker(Worker):
         local_path = model_path
 
         # note that we have to create model in fp32. Otherwise, the optimizer is in bf16, which is incorrect
-        # TODO(zhangchi.usc1992): 1. support create from random initialized model. 2. Support init with FSDP directly
         self.tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
         self.processor = hf_processor(local_path, trust_remote_code=trust_remote_code)
 
@@ -225,7 +222,7 @@ class ActorRolloutRefWorker(Worker):
         if self.rank == 0:
             print(f"Model config after override: {actor_model_config}")
 
-        # NOTE(fix me): tie_word_embedding causes meta_tensor init to hang
+        # Tied embeddings require initialization outside the meta-device path.
         init_context = get_init_weight_context_manager(use_meta_tensor=not actor_model_config.tie_word_embeddings, mesh=self.device_mesh)
 
         with init_context(), warnings.catch_warnings():
@@ -255,7 +252,7 @@ class ActorRolloutRefWorker(Worker):
                 use_fused_kernels=use_fused_kernels,
             )
 
-            # some parameters may not in torch_dtype. TODO(zhangchi.usc1992) remove this after we switch to fsdp2
+            # Normalize parameter dtypes before FSDP wrapping.
             actor_module.to(torch_dtype)
 
             if enable_gradient_checkpointing:
@@ -295,7 +292,7 @@ class ActorRolloutRefWorker(Worker):
         auto_wrap_policy = get_fsdp_wrap_policy(module=actor_module, config=fsdp_config.get("wrap_policy", None), is_lora=self.config.model.get('lora_rank', 0) > 0)
 
         if self._is_rollout and self.config.rollout.name == "hf":
-            # TODO(zhangchi.usc1992, shengguangming) fix me. Current, auto_wrap_policy causes HFRollout to hang in Gemma
+            # Auto-wrapping can deadlock Gemma generation in HFRollout.
             auto_wrap_policy = None
 
         if self.rank == 0:
@@ -304,7 +301,6 @@ class ActorRolloutRefWorker(Worker):
         fsdp_mesh = self.device_mesh
         sharding_strategy = get_sharding_strategy(fsdp_mesh)
 
-        # TODO: add transformer policy
         # We force reference policy to use CPUOffload to save memory.
         # We force turn off CPUOffload for actor because it causes incorrect results when using grad accumulation
         cpu_offload = None if role == "actor" else CPUOffload(offload_params=True)
@@ -351,7 +347,6 @@ class ActorRolloutRefWorker(Worker):
 
         log_gpu_memory_usage(f"After {role} FSDP init", logger=logger)
 
-        # TODO: add more optimizer args into config
         if role == "actor" and optim_config is not None:
             from verl.utils.torch_functional import get_constant_schedule_with_warmup, get_cosine_schedule_with_warmup
 
@@ -391,7 +386,6 @@ class ActorRolloutRefWorker(Worker):
     def _build_rollout(self, trust_remote_code=False):
         from torch.distributed.device_mesh import init_device_mesh
 
-        # TODO(sgm): support FSDP hybrid shard for larger model
         infer_tp = self.config.rollout.tensor_model_parallel_size
         dp = self.world_size // infer_tp
         assert self.world_size % infer_tp == 0, f"rollout world_size: {self.world_size} is not divisible by infer_tp: {infer_tp}"
@@ -403,7 +397,6 @@ class ActorRolloutRefWorker(Worker):
 
             rollout = HFRollout(module=self.actor_module_fsdp, config=self.config.rollout)
             rollout_sharding_manager = BaseShardingManager()
-            # TODO: a sharding manager that do nothing?
 
         elif rollout_name == "vllm":
             from verl.workers.rollout.vllm_rollout import vllm_mode, vLLMRollout
@@ -578,9 +571,15 @@ class ActorRolloutRefWorker(Worker):
 
         if self._is_ref:
             local_path = copy_to_local(self.config.model.path, use_shm=use_shm)
+            ref_fsdp_config = self.config.ref.fsdp_config
+            if self._is_actor and self.config.actor.get("policy_loss", {}).get("loss_mode") == "crpo":
+                if self.config.actor.get("crpo", {}).get("teacher_regularization", "ema") == "ema":
+                    # EMA combines corresponding local shards, so wrapping and
+                    # parameter dtypes must match the actor. The ref role still offloads.
+                    ref_fsdp_config = self.config.actor.fsdp_config
             self.ref_module_fsdp = self._build_model_optimizer(
                 model_path=local_path,
-                fsdp_config=self.config.ref.fsdp_config,
+                fsdp_config=ref_fsdp_config,
                 optim_config=None,
                 override_model_config=override_model_config,
                 use_remove_padding=use_remove_padding,
@@ -611,12 +610,15 @@ class ActorRolloutRefWorker(Worker):
 
         if self._is_actor:
             self.flops_counter = FlopsCounter(self.actor_model_config)
+            crpo_cfg = self.config.actor.get("crpo", {})
+            ema_teacher = self.actor.teacher_module if crpo_cfg.get("teacher_regularization", "ema") == "ema" else None
             self.checkpoint_manager = FSDPCheckpointManager(
                 model=self.actor_module_fsdp,
                 optimizer=self.actor.actor_optimizer,
                 lr_scheduler=self.actor_lr_scheduler,
                 processing_class=self.processor if self.processor is not None else self.tokenizer,
                 checkpoint_contents=self.config.actor.checkpoint.contents,
+                teacher_model=ema_teacher,
             )
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
@@ -647,7 +649,6 @@ class ActorRolloutRefWorker(Worker):
             metrics["actor/lr"] = lr
             self.actor_lr_scheduler.step()
 
-            # TODO: here, we should return all metrics
             output = DataProto(meta_info={"metrics": metrics})
 
             output = self.ulysses_sharding_manager.postprocess_data(data=output)
@@ -1155,7 +1156,6 @@ class CriticWorker(Worker):
             offload_fsdp_optimizer(self.critic_optimizer)
 
 
-# TODO(sgm): we may need to extract it to dp_reward_model.py
 class RewardModelWorker(Worker):
     """
     Note that we only implement the reward model that is subclass of AutoModelForTokenClassification.

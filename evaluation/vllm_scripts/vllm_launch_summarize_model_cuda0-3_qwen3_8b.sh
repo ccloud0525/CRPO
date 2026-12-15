@@ -1,8 +1,10 @@
 #!/bin/bash
 
 # Activate the Conda environment
-source < /path/to/your/conda >/bin/activate
-conda activate < your env name >
+CONDA_PATH="${CONDA_PATH:-/path/to/conda}"
+CONDA_ENV="${CONDA_ENV:-crpo}"
+source "$CONDA_PATH/etc/profile.d/conda.sh" || exit $?
+conda activate "$CONDA_ENV" || exit $?
 
 # Switch to the script's directory
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
@@ -18,8 +20,8 @@ MODEL_NAME="Qwen2.5-72B-Instruct"
 
 # Launch Instance 1 - using GPU 0 and 1
 echo "Starting Instance 1 on GPU 0,1"
-CUDA_VISIBLE_DEVICES=0,1 nohup vllm serve $MODEL_PATH \
-    --served-model-name $MODEL_NAME \
+CUDA_VISIBLE_DEVICES=0,1 nohup vllm serve "$MODEL_PATH" \
+    --served-model-name "$MODEL_NAME" \
     --max-model-len 32768 \
     --tensor_parallel_size 2 \
     --gpu-memory-utilization 0.75 \
@@ -29,8 +31,8 @@ echo "Instance 1 deployed on port 8004 using GPU 0,1"
 
 # Launch Instance 2 - using GPU 2 and 3
 echo "Starting Instance 2 on GPU 2,3"
-CUDA_VISIBLE_DEVICES=2,3 nohup vllm serve $MODEL_PATH \
-    --served-model-name $MODEL_NAME \
+CUDA_VISIBLE_DEVICES=2,3 nohup vllm serve "$MODEL_PATH" \
+    --served-model-name "$MODEL_NAME" \
     --max-model-len 32768 \
     --tensor_parallel_size 2 \
     --gpu-memory-utilization 0.75 \
@@ -46,4 +48,7 @@ echo "---------------------------------------"
 
 # Gracefully terminate both instances on SIGTERM
 trap "kill $INSTANCE1_PID $INSTANCE2_PID" SIGTERM
-wait $INSTANCE1_PID $INSTANCE2_PID
+status=0
+wait "$INSTANCE1_PID" || status=$?
+wait "$INSTANCE2_PID" || status=$?
+exit "$status"

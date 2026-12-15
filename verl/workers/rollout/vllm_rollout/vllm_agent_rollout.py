@@ -75,7 +75,7 @@ class vLLMAgentRollout(vLLMRollout):
                 dtype=object
             )
 
-        # --- 1. Prepare Sampling Parameters ---
+        # Prepare Sampling Parameters
         do_sample = prompts.meta_info.get('do_sample', True)
         is_validate = prompts.meta_info.get('validate', False)
         
@@ -92,7 +92,7 @@ class vLLMAgentRollout(vLLMRollout):
         sampling_kwargs.update(kwargs)
 
         with self.update_sampling_params(**sampling_kwargs):
-            # --- 2. Drive the agent's reset/step loop ---
+            # Drive the agent's reset/step loop
             self.agent.reset(prompts, self.sampling_params)
 
             while True:
@@ -100,10 +100,10 @@ class vLLMAgentRollout(vLLMRollout):
                 if torch.all(dones):
                     break
             
-            # --- 3. Get final results from the agent ---
+            # Get final results from the agent
             agent_output_batch = self.agent.get_final_responses()
 
-        # --- 4. Finalize the DataProto ---
+        # Finalize the DataProto
         responses = agent_output_batch.pop('responses')
         loss_mask = agent_output_batch.pop('loss_mask')
 

@@ -1,8 +1,11 @@
 #!/bin/bash
+set -euo pipefail
 
 # Activate the Conda environment
-source < /path/to/your/conda >/bin/activate
-conda activate < your env name >
+CONDA_PATH="${CONDA_PATH:-/path/to/conda}"
+CONDA_ENV="${CONDA_ENV:-crpo}"
+source "$CONDA_PATH/etc/profile.d/conda.sh"
+conda activate "$CONDA_ENV"
 
 # Switch to the script's directory
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
@@ -10,24 +13,13 @@ cd "$SCRIPT_DIR"
 echo "Switched to directory: $SCRIPT_DIR"
 
 # Set Python environment
-export PYTHONPATH=$(pwd):$PYTHONPATH
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
 # datasets
 data_names=(
-    # "aime24"
-    # "aime25"
-    # "math500"
-    # "gsm8k"
-    # "math"
-    # "webwalker"
-    # "hotpotqa"
-    # "2wiki"
-    # "bamboogle"
-    # "musique"
     "hle"
     "gaia"
 )
-DATASET_NAME=$(echo "${data_names[@]}" | tr '\n' ' ')
 
 # Reasoning model endpoints
 infer_endpoints=(
@@ -80,11 +72,9 @@ MAX_CONCURRENT=50                  # Max concurrent requests
 COUNTS=500                        # Number of samples to process
 
 # Tool configurations
-CONDA_PATH="<your conda path>/"   # Conda installation path
-CONDA_ENV="<your conda env>"                                # Conda environment name
 PYTHON_MAX_CONCURRENT=32                        # Max concurrent Python executor
-BING_API_KEY="<your bing search key>"  # Bing Search API key
-BING_ZONE="<bing zone>"                        # Bing search zone
+BING_API_KEY="${BRIGHTDATA_API_KEY:?Set BRIGHTDATA_API_KEY}"
+BING_ZONE="${BRIGHTDATA_ZONE:?Set BRIGHTDATA_ZONE}"
 SEARCH_MAX_RESULTS=10                            # Max number of search results
 SEARCH_RESULT_LENGTH=1000                        # Max length per search result
 BING_REQUESTS_PER_SECOND=32.0                    # Max Bing search requests per second
@@ -98,69 +88,56 @@ SUMM_MODEL_PATH="<summ model path>"
 SEARCH_CACHE_FILE="search_cache.db"
 URL_CACHE_FILE="search_url_cache.db"
 
-# Build command line arguments
-CMD="python -u infer.py"
-CMD+=" --endpoints $ENDPOINTS"
-CMD+=" --model_path $MODEL_PATH"
-CMD+=" --default_model $DEFAULT_MODEL"
-CMD+=" --infer_mode $INFER_MODE"
-
-# If API_KEYS is not empty, add the parameter
-if [ ! -z "$API_KEYS" ]; then
-    CMD+=" --api_keys $API_KEYS"
+read -r -a turns <<< "$TURNS"
+read -r -a summary_endpoints <<< "$SUMM_MODEL_URLS"
+CMD=(
+    python -u infer.py
+    --endpoints "${infer_endpoints[@]}"
+    --model_path "$MODEL_PATH"
+    --default_model "$DEFAULT_MODEL"
+    --infer_mode "$INFER_MODE"
+    --temperature "$TEMPERATURE"
+    --max_tokens "$MAX_TOKENS"
+    --top_p "$TOP_P"
+    --top_k "$TOP_K"
+    --min_p "$MIN_P"
+    --repetition_penalty "$REPETITION_PENALTY"
+    --include_stop_str_in_output "$INCLUDE_STOP_STR"
+    --max_concurrent_requests "$MAX_CONCURRENT"
+    --dataset_name "${data_names[@]}"
+    --output_path "$OUTPUT_PATH"
+    --prompt_type "$PROMPT_TYPE"
+    --counts "$COUNTS"
+    --max_python_times "$MAX_PYTHON_TIMES"
+    --max_search_times "$MAX_SEARCH_TIMES"
+    --sample_timeout "$SAMPLE_TIMEOUT"
+    --conda_path "$CONDA_PATH"
+    --conda_env "$CONDA_ENV"
+    --python_max_concurrent "$PYTHON_MAX_CONCURRENT"
+    --bing_api_key "$BING_API_KEY"
+    --bing_zone "$BING_ZONE"
+    --search_max_results "$SEARCH_MAX_RESULTS"
+    --search_result_length "$SEARCH_RESULT_LENGTH"
+    --bing_requests_per_second "$BING_REQUESTS_PER_SECOND"
+    --bing_max_retries "$BING_MAX_RETRIES"
+    --bing_retry_delay "$BING_RETRY_DELAY"
+    --summ_model_urls "${summary_endpoints[@]}"
+    --summ_model_name "$SUMM_MODEL_NAME"
+    --summ_model_path "$SUMM_MODEL_PATH"
+    --search_cache_file "$SEARCH_CACHE_FILE"
+    --url_cache_file "$URL_CACHE_FILE"
+    --turns "${turns[@]}"
+)
+if [[ -n "$API_KEYS" ]]; then
+    read -r -a api_keys <<< "$API_KEYS"
+    CMD+=(--api_keys "${api_keys[@]}")
+fi
+if [[ -n "$DATA_PATH" ]]; then
+    CMD+=(--data_path "$DATA_PATH")
 fi
 
-# Add generation parameters
-CMD+=" --temperature $TEMPERATURE"
-CMD+=" --max_tokens $MAX_TOKENS"
-CMD+=" --top_p $TOP_P"
-CMD+=" --top_k $TOP_K"
-CMD+=" --min_p $MIN_P"
-CMD+=" --repetition_penalty $REPETITION_PENALTY"
-CMD+=" --include_stop_str_in_output $INCLUDE_STOP_STR"
-
-# Add inference config parameters
-CMD+=" --max_concurrent_requests $MAX_CONCURRENT"
-CMD+=" --dataset_name $DATASET_NAME"
-CMD+=" --output_path $OUTPUT_PATH"
-CMD+=" --prompt_type $PROMPT_TYPE"
-CMD+=" --counts $COUNTS"
-CMD+=" --max_python_times $MAX_PYTHON_TIMES"
-CMD+=" --max_search_times $MAX_SEARCH_TIMES"
-CMD+=" --sample_timeout $SAMPLE_TIMEOUT"
-
-# If DATA_PATH is not empty, add the parameter
-if [ ! -z "$DATA_PATH" ]; then
-    CMD+=" --data_path $DATA_PATH"
-fi
-
-# Add tool config parameters
-CMD+=" --conda_path $CONDA_PATH"
-CMD+=" --conda_env $CONDA_ENV"
-CMD+=" --python_max_concurrent $PYTHON_MAX_CONCURRENT"
-CMD+=" --bing_api_key $BING_API_KEY"
-CMD+=" --bing_zone $BING_ZONE"
-CMD+=" --search_max_results $SEARCH_MAX_RESULTS"
-CMD+=" --search_result_length $SEARCH_RESULT_LENGTH"
-CMD+=" --bing_requests_per_second $BING_REQUESTS_PER_SECOND"
-CMD+=" --bing_max_retries $BING_MAX_RETRIES"
-CMD+=" --bing_retry_delay $BING_RETRY_DELAY"
-
-# Additional parameters for search tool
-CMD+=" --summ_model_urls $SUMM_MODEL_URLS"
-CMD+=" --summ_model_name $SUMM_MODEL_NAME"
-CMD+=" --summ_model_path $SUMM_MODEL_PATH"
-CMD+=" --search_cache_file $SEARCH_CACHE_FILE"
-CMD+=" --url_cache_file $URL_CACHE_FILE"
-
-CMD+=" --turns $TURNS"
-
-# Create output directory
 OUTPUT_DIR=$(dirname "$OUTPUT_PATH")
-mkdir -p "$OUTPUT_DIR"
+mkdir -p "$OUTPUT_DIR" logs
 echo "Created output directory: $OUTPUT_DIR"
 
-echo $CMD
-
-# Execute command
-eval $CMD | tee logs/infer.log 2>&1
+"${CMD[@]}" 2>&1 | tee logs/infer.log

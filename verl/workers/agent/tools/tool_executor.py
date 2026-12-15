@@ -6,10 +6,6 @@ from typing import Dict, Any
 
 from omegaconf import DictConfig, OmegaConf
 
-# It's better to have a clear contract for what a "tool" is.
-# Assuming BaseTool exists and has `trigger_tag` and `execute` methods.
-# If it doesn't exist, we might need to define a Protocol here.
-# from verl.workers.rollout.tools.base_tool import BaseTool # This path is assumed
 from verl.workers.agent.tools.base_tool import BaseTool
 
 logger = logging.getLogger(__name__)

@@ -61,7 +61,6 @@ from verl.utils.model import compute_position_id_with_mask
 from verl.utils.seqlen_balancing import get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.utils.torch_functional import masked_mean
 from verl.utils.tracking import ValidationGenerationsLogger
-from verl.workers.rollout.async_server import AsyncLLMServerManager
 
 WorkerType = Type[Worker]
 
@@ -177,17 +176,9 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: core_algos.AdaptiveKLController, 
             - The updated data with token-level rewards adjusted by KL penalty
             - A dictionary of metrics related to the KL penalty
     """
-    responses = data.batch["responses"]
-    response_length = responses.size(1)
     token_level_scores = data.batch["token_level_scores"]
     batch_size = data.batch.batch_size[0]
-
-    if multi_turn:
-        loss_mask = data.batch["loss_mask"]
-        response_mask = loss_mask[:, -response_length:]
-    else:
-        attention_mask = data.batch["attention_mask"]
-        response_mask = attention_mask[:, -response_length:]
+    response_mask = _response_loss_mask(data)
 
     # compute kl between ref_policy and current policy
     # When apply_kl_penalty, algorithm.use_kl_in_reward=True, so the reference model has been enabled.
@@ -224,7 +215,18 @@ def compute_response_mask(data: DataProto):
     responses = data.batch["responses"]
     response_length = responses.size(1)
     attention_mask = data.batch["attention_mask"]
-    return attention_mask[:, -response_length:]
+    return attention_mask[:, attention_mask.size(1) - response_length:]
+
+
+def _response_loss_mask(data: DataProto):
+    """Exclude tool observations from optimization while retaining attention context."""
+    response_mask = data.batch.get("response_mask")
+    if response_mask is None:
+        response_mask = compute_response_mask(data)
+    if "loss_mask" in data.batch:
+        loss_mask = data.batch["loss_mask"]
+        return response_mask * loss_mask[:, loss_mask.size(1) - response_mask.size(1):]
+    return response_mask
 
 
 def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_repeat=1, multi_turn=False, norm_adv_by_std_in_grpo=True, **kwargs):
@@ -248,13 +250,12 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
     # Back-compatible with trainers that do not compute response mask in fit
     if "response_mask" not in data.batch:
         data.batch["response_mask"] = compute_response_mask(data)
-    # prepare response group
-    # TODO: add other ways to estimate advantages
+    calculation_mask = _response_loss_mask(data)
     if adv_estimator == AdvantageEstimator.GAE:
         advantages, returns = core_algos.compute_gae_advantage_return(
             token_level_rewards=data.batch["token_level_rewards"],
             values=data.batch["values"],
-            response_mask=data.batch["response_mask"],
+            response_mask=calculation_mask,
             gamma=gamma,
             lam=lam,
         )
@@ -267,16 +268,9 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
                 kwargs.get("pf_ppo_weight_pow", 2.0),
             )
     elif adv_estimator == AdvantageEstimator.GRPO:
-        # TODO: test on more adv estimator type
-        grpo_calculation_mask = data.batch["response_mask"]
-        if multi_turn:
-            # If multi-turn, replace the mask with the relevant part of loss_mask
-            response_length = grpo_calculation_mask.size(1)  # Get length from the initial response mask
-            grpo_calculation_mask = data.batch["loss_mask"][:, -response_length:]  # This mask is the one intended for GRPO
-        # Call compute_grpo_outcome_advantage with parameters matching its definition
         advantages, returns = core_algos.compute_grpo_outcome_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
-            response_mask=grpo_calculation_mask,
+            response_mask=calculation_mask,
             index=data.non_tensor_batch["uid"],
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
         )
@@ -285,7 +279,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
     elif adv_estimator == AdvantageEstimator.GRPO_PASSK:
         advantages, returns = core_algos.compute_grpo_passk_outcome_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
-            response_mask=data.batch["response_mask"],
+            response_mask=calculation_mask,
             index=data.non_tensor_batch["uid"],
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
         )
@@ -294,7 +288,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
     elif adv_estimator == AdvantageEstimator.REINFORCE_PLUS_PLUS_BASELINE:
         advantages, returns = core_algos.compute_reinforce_plus_plus_baseline_outcome_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
-            response_mask=data.batch["response_mask"],
+            response_mask=calculation_mask,
             index=data.non_tensor_batch["uid"],
         )
         data.batch["advantages"] = advantages
@@ -302,7 +296,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
     elif adv_estimator == AdvantageEstimator.REINFORCE_PLUS_PLUS:
         advantages, returns = core_algos.compute_reinforce_plus_plus_outcome_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
-            response_mask=data.batch["response_mask"],
+            response_mask=calculation_mask,
             gamma=gamma,
         )
         data.batch["advantages"] = advantages
@@ -311,7 +305,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
         advantages, returns = core_algos.compute_remax_outcome_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
             reward_baselines=data.batch["reward_baselines"],
-            response_mask=data.batch["response_mask"],
+            response_mask=calculation_mask,
         )
 
         data.batch["advantages"] = advantages
@@ -319,7 +313,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
     elif adv_estimator == AdvantageEstimator.RLOO:
         advantages, returns = core_algos.compute_rloo_outcome_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
-            response_mask=data.batch["response_mask"],
+            response_mask=calculation_mask,
             index=data.non_tensor_batch["uid"],
         )
         data.batch["advantages"] = advantages
@@ -327,7 +321,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
     elif adv_estimator == AdvantageEstimator.OPO:
         advantages, returns = core_algos.compute_opo_outcome_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
-            response_mask=data.batch["response_mask"],
+            response_mask=calculation_mask,
             index=data.non_tensor_batch["uid"],
         )
         data.batch["advantages"] = advantages
@@ -385,7 +379,6 @@ class RayPPOTrainer:
 
         self.tokenizer = tokenizer
         self.tokenizer.padding_side = "left"
-        self.tokenizer.truncation_side = config.actor_rollout_ref.actor.get("self_distillation", {}).get("reprompt_truncation", "error")
         self.processor = processor
         self.config = config
         self.reward_fn = reward_fn
@@ -433,8 +426,37 @@ class RayPPOTrainer:
 
     def _validate_config(self):
         config = self.config
-        # number of GPUs total
         n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
+        actor = config.actor_rollout_ref.actor
+        train_batch_size = config.data.get("gen_batch_size", config.data.train_batch_size)
+        if actor.get("policy_loss", {}).get("loss_mode", "vanilla") == "crpo":
+            if actor.strategy not in {"fsdp", "fsdp2"}:
+                raise ValueError("CRPO requires the FSDP actor implementation.")
+            self_distillation = actor.get("self_distillation")
+            if self_distillation is None:
+                raise ValueError("CRPO requires actor.self_distillation to build teacher contexts.")
+            if not config.data.get("return_raw_chat", False):
+                raise ValueError("CRPO requires data.return_raw_chat=True for teacher prompts.")
+            if self_distillation.get("reprompt_truncation", "error") not in {"left", "right", "error"}:
+                raise ValueError("self_distillation.reprompt_truncation must be left, right, or error.")
+            if config.algorithm.get("use_pf_ppo", False):
+                raise ValueError("CRPO cannot use pf_ppo resampling because it breaks rollout groups.")
+            if actor.get("use_kl_loss", False):
+                raise ValueError("CRPO replaces frozen-reference KL; set actor.use_kl_loss=False.")
+            if config.algorithm.use_kl_in_reward:
+                raise ValueError("CRPO requires algorithm.use_kl_in_reward=False to preserve outcome rewards and teacher selection.")
+            if actor.get("crpo", {}).get("combine_grpo", False):
+                if config.algorithm.adv_estimator != AdvantageEstimator.GRPO:
+                    raise ValueError("CRPO* (combine_grpo=True) requires algorithm.adv_estimator=grpo.")
+            sp_size = actor.get("ulysses_sequence_parallel_size", 1)
+            if sp_size < 1 or n_gpus % sp_size:
+                raise ValueError("CRPO sequence-parallel size must divide the worker world size.")
+            dp_size = n_gpus // sp_size
+            mini_batch_size = actor.ppo_mini_batch_size
+            if train_batch_size % dp_size or mini_batch_size <= 0 or mini_batch_size % dp_size:
+                raise ValueError(f"CRPO rollout and PPO mini-batch prompt counts must be multiples of data-parallel size {dp_size}.")
+            if train_batch_size % mini_batch_size:
+                raise ValueError("CRPO rollout prompt count must be divisible by actor.ppo_mini_batch_size.")
         if config.actor_rollout_ref.actor.strategy == "megatron":
             model_parallel_size = config.actor_rollout_ref.actor.megatron.tensor_model_parallel_size * config.actor_rollout_ref.actor.megatron.pipeline_model_parallel_size
             assert n_gpus % (model_parallel_size * config.actor_rollout_ref.actor.megatron.context_parallel_size) == 0, f"n_gpus ({n_gpus}) must be divisible by model_parallel_size ({model_parallel_size}) times context_parallel_size ({config.actor_rollout_ref.actor.megatron.context_parallel_size})"
@@ -444,7 +466,7 @@ class RayPPOTrainer:
             minimal_bsz = n_gpus
 
         # 1. Check total batch size for data correctness
-        real_train_batch_size = config.data.train_batch_size * config.actor_rollout_ref.rollout.n
+        real_train_batch_size = train_batch_size * config.actor_rollout_ref.rollout.n
         assert real_train_batch_size % minimal_bsz == 0, f"real_train_batch_size ({real_train_batch_size}) must be divisible by minimal possible batch size ({minimal_bsz})"
 
         # A helper function to check "micro_batch_size" vs "micro_batch_size_per_gpu"
@@ -476,15 +498,14 @@ class RayPPOTrainer:
                 "actor_rollout_ref.actor",
             )
 
-            if self.use_reference_policy:
-                # reference: log_prob_micro_batch_size vs. log_prob_micro_batch_size_per_gpu
-                check_mutually_exclusive(
-                    config.actor_rollout_ref.ref.log_prob_micro_batch_size,
-                    config.actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu,
-                    "actor_rollout_ref.ref",
-                )
+        if self.use_reference_policy and not config.actor_rollout_ref.ref.get("log_prob_use_dynamic_bsz", False):
+            check_mutually_exclusive(
+                config.actor_rollout_ref.ref.log_prob_micro_batch_size,
+                config.actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu,
+                "actor_rollout_ref.ref",
+            )
 
-            #  The rollout section also has log_prob_micro_batch_size vs. log_prob_micro_batch_size_per_gpu
+        if not config.actor_rollout_ref.rollout.get("log_prob_use_dynamic_bsz", False):
             check_mutually_exclusive(
                 config.actor_rollout_ref.rollout.log_prob_micro_batch_size,
                 config.actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu,
@@ -505,7 +526,7 @@ class RayPPOTrainer:
         #    ppo_mini_batch_size is divisible by ppo_micro_batch_size
         #    ppo_micro_batch_size * sequence_parallel_size >= n_gpus
         if not config.actor_rollout_ref.actor.use_dynamic_bsz:
-            assert config.data.train_batch_size >= config.actor_rollout_ref.actor.ppo_mini_batch_size
+            assert train_batch_size >= config.actor_rollout_ref.actor.ppo_mini_batch_size
             sp_size = config.actor_rollout_ref.actor.get("ulysses_sequence_parallel_size", 1)
             if config.actor_rollout_ref.actor.ppo_micro_batch_size is not None:
                 assert config.actor_rollout_ref.actor.ppo_mini_batch_size % config.actor_rollout_ref.actor.ppo_micro_batch_size == 0
@@ -630,7 +651,7 @@ class RayPPOTrainer:
         }
 
         for k, v in reward_extra_infos_dict.items():
-            if len(v) == n:
+            if len(v) == n and k not in base_data:
                 base_data[k] = v
 
         with open(filename, "w") as f:
@@ -737,10 +758,15 @@ class RayPPOTrainer:
             scores = reward_tensor.sum(-1).cpu().tolist()
             sample_scores.extend(scores)
 
-            reward_extra_infos_dict["reward"].extend(scores)
-            if "reward_extra_info" in result:
-                for key, lst in result["reward_extra_info"].items():
-                    reward_extra_infos_dict[key].extend(lst)
+            batch_info = dict(result.get("reward_extra_info", {}))
+            batch_info["reward"] = scores
+            if any(len(values) != len(scores) for values in batch_info.values()):
+                raise ValueError("Validation reward metadata must have one entry per rollout.")
+            for key in batch_info:
+                if key not in reward_extra_infos_dict:
+                    reward_extra_infos_dict[key] = [None] * (len(sample_scores) - len(scores))
+            for key, values in reward_extra_infos_dict.items():
+                values.extend(batch_info[key] if key in batch_info else [None] * len(scores))
 
             data_source_lst.append(test_batch.non_tensor_batch.get("data_source", ["unknown"] * reward_tensor.shape[0]))
 
@@ -762,7 +788,9 @@ class RayPPOTrainer:
 
         data_sources = np.concatenate(data_source_lst, axis=0)
 
-        data_src2var2metric2val = process_validation_metrics(data_sources, sample_inputs, reward_extra_infos_dict)
+        # Optional fields are retained in dumps; only complete observations define validation metrics.
+        metric_infos = {key: values for key, values in reward_extra_infos_dict.items() if all(value is not None for value in values)}
+        data_src2var2metric2val = process_validation_metrics(data_sources, sample_inputs, metric_infos)
         metric_dict = {}
         for data_source, var2metric2val in data_src2var2metric2val.items():
             core_var = "acc" if "acc" in var2metric2val else "reward"
@@ -862,6 +890,8 @@ class RayPPOTrainer:
         # create async rollout manager and request scheduler
         self.async_rollout_mode = False
         if self.config.actor_rollout_ref.rollout.mode == "async":
+            from verl.workers.rollout.async_server import AsyncLLMServerManager
+
             self.async_rollout_mode = True
             self.async_rollout_manager = AsyncLLMServerManager(
                 config=self.config.actor_rollout_ref,
@@ -965,20 +995,42 @@ class RayPPOTrainer:
     ) -> list[Any]:
         """Collect environment feedback from reward_extra_infos_dict."""
         feedback_list: list[Any] = [None] * batch_size
-        if include_environment_feedback and reward_extra_infos_dict is not None:
-            raw_feedback = reward_extra_infos_dict.get("feedback", [])
-            for i in range(min(len(raw_feedback), batch_size)):
-                if raw_feedback[i] and isinstance(raw_feedback[i], str) and raw_feedback[i].strip():
-                    feedback_list[i] = raw_feedback[i]
+        if include_environment_feedback and reward_extra_infos_dict is not None and "feedback" in reward_extra_infos_dict:
+            raw_feedback = reward_extra_infos_dict["feedback"]
+            if len(raw_feedback) != batch_size:
+                raise ValueError("Reward feedback must have one entry per rollout.")
+            for i, feedback in enumerate(raw_feedback):
+                if isinstance(feedback, str) and feedback.strip():
+                    feedback_list[i] = feedback
         return feedback_list
 
-    def _collect_solutions_by_uid(self, batch: DataProto, reward_tensor: torch.Tensor, success_reward_threshold: float) -> dict[Any, list[int]]:
-        """Collect indices of successful solutions grouped by uid."""
+    @staticmethod
+    def _attach_reward_extra_info(batch: DataProto, reward_extra_info: dict[str, list]):
+        """Keep scorer metadata in rows so dispatch and balancing preserve its identity."""
+        batch_size = len(batch)
+        if any(len(values) != batch_size for values in reward_extra_info.values()):
+            raise ValueError("Reward metadata must have one entry per rollout.")
+        rows = np.empty(batch_size, dtype=object)
+        for i in range(batch_size):
+            rows[i] = {key: values[i] for key, values in reward_extra_info.items()}
+        batch.non_tensor_batch["reward_extra_info"] = rows
+
+    def _collect_solutions_by_uid(self, batch: DataProto, reward_tensor: torch.Tensor, success_reward_threshold: float, reward_extra_info=None) -> dict[Any, list[int]]:
+        """Select verified complete answers before falling back to a reward threshold."""
         seq_scores = reward_tensor.sum(dim=-1).detach().cpu().numpy()
+        reward_extra_info = reward_extra_info or {}
+        success = reward_extra_info.get("success")
+        f1_scores = reward_extra_info.get("f1_score")
         uids = batch.non_tensor_batch["uid"]
         success_by_uid: dict[Any, list[int]] = defaultdict(list)
         for idx, uid in enumerate(uids):
-            if seq_scores[idx] >= success_reward_threshold:
+            if success is not None and success[idx] is not None:
+                is_success = bool(success[idx])
+            elif f1_scores is not None and f1_scores[idx] is not None:
+                is_success = f1_scores[idx] == 1.0
+            else:
+                is_success = seq_scores[idx] >= success_reward_threshold
+            if is_success:
                 success_by_uid[uid].append(idx)
         return success_by_uid
 
@@ -1010,23 +1062,16 @@ class RayPPOTrainer:
         reward_tensor: torch.Tensor,
         reward_extra_infos_dict: Optional[dict[str, list]] = None,
     ) -> Optional[tuple]:
-        """Build self-distillation teacher prompt batch for CRPO training.
-
-        Ported from SDPO's full implementation with support for:
-        - Environment feedback (include_environment_feedback, feedback_template)
-        - Solution demonstration (solution_template, dont_reprompt_on_self_success)
-        - Thinking trace removal (remove_thinking_from_demonstration)
-        - Template-based reprompting (reprompt_template)
-        """
+        """Build teacher contexts from successful group peers and environment feedback."""
         self_distillation_cfg = self.config.actor_rollout_ref.actor.get("self_distillation", None)
         loss_mode = self.config.actor_rollout_ref.actor.get("policy_loss", {}).get("loss_mode", "vanilla")
         if self_distillation_cfg is None or loss_mode != "crpo":
             return None
 
         device = batch.batch["input_ids"].device
-        response_mask = batch.batch["response_mask"]
+        response_mask = compute_response_mask(batch)
         responses = batch.batch["responses"]
-        response_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in responses]
+        response_texts = [self.tokenizer.decode(ids[mask.bool()], skip_special_tokens=True) for ids, mask in zip(responses, response_mask)]
         prompt_texts = [msgs[-1]["content"] for msgs in batch.non_tensor_batch["raw_prompt"]]
         batch_size = batch.batch.batch_size[0]
 
@@ -1041,6 +1086,7 @@ class RayPPOTrainer:
         success_by_uid = self._collect_solutions_by_uid(
             batch, reward_tensor,
             success_reward_threshold=self_distillation_cfg.get("success_reward_threshold", 1.0),
+            reward_extra_info=reward_extra_infos_dict,
         )
         solution_strs = [
             self._get_solution(
@@ -1107,26 +1153,14 @@ class RayPPOTrainer:
 
         messages = [_build_teacher_message(i) for i in range(batch_size)]
 
-        # Tokenize teacher prompts
-        enable_thinking = True
-        if self.config.data.get("apply_chat_template_kwargs", None):
-            enable_thinking = self.config.data.apply_chat_template_kwargs.get("enable_thinking", True)
-
+        template_kwargs = dict(self.config.data.get("apply_chat_template_kwargs") or {})
+        template_kwargs.setdefault("enable_thinking", True)
         max_reprompt_len = self_distillation_cfg.get("max_reprompt_len", 10240)
+        truncation = self_distillation_cfg.get("reprompt_truncation", "error")
+        original_truncation_side = self.tokenizer.truncation_side
         try:
-            teacher_prompt = self.tokenizer.apply_chat_template(
-                messages,
-                tokenize=True,
-                return_tensors="pt",
-                return_dict=True,
-                continue_final_message=False,
-                add_generation_prompt=True,
-                enable_thinking=enable_thinking,
-                max_length=max_reprompt_len,
-                padding=True,
-                truncation=True,
-            )
-        except TypeError:
+            if truncation != "error":
+                self.tokenizer.truncation_side = truncation
             teacher_prompt = self.tokenizer.apply_chat_template(
                 messages,
                 tokenize=True,
@@ -1135,8 +1169,13 @@ class RayPPOTrainer:
                 add_generation_prompt=True,
                 max_length=max_reprompt_len,
                 padding=True,
-                truncation=True,
+                truncation=truncation != "error",
+                **template_kwargs,
             )
+        finally:
+            self.tokenizer.truncation_side = original_truncation_side
+        if teacher_prompt["input_ids"].size(1) > max_reprompt_len:
+            raise ValueError("Teacher prompt exceeds self_distillation.max_reprompt_len; choose left/right reprompt_truncation or raise the limit.")
 
         teacher_input_ids = torch.cat([teacher_prompt["input_ids"].to(device), responses], dim=1)
         teacher_attention_mask = torch.cat([teacher_prompt["attention_mask"].to(device), response_mask], dim=1)
@@ -1341,10 +1380,7 @@ class RayPPOTrainer:
                     with _timer("old_log_prob", timing_raw):
                         old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
                         entropys = old_log_prob.batch["entropys"]
-                        if "loss_mask" in batch.batch.keys():
-                            loss_mask = batch.batch["loss_mask"]
-                        else:
-                            loss_mask = batch.batch["response_mask"]
+                        loss_mask = _response_loss_mask(batch)
                         loss_agg_mode = self.config.actor_rollout_ref.actor.loss_agg_mode
                         entropy_loss = agg_loss(loss_mat=entropys, loss_mask=loss_mask, loss_agg_mode=loss_agg_mode)
                         old_log_prob_metrics = {"actor/entropy_loss": entropy_loss.detach().item()}
@@ -1397,6 +1433,7 @@ class RayPPOTrainer:
                         if self.config.reward_model.launch_reward_fn_async:
                             reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
                         batch.batch["token_level_scores"] = reward_tensor
+                        self._attach_reward_extra_info(batch, reward_extra_infos_dict)
 
                         # Build self-distillation batch for CRPO
                         self_distillation_data = self._maybe_build_self_distillation_batch(batch, reward_tensor, reward_extra_infos_dict)
@@ -1404,10 +1441,6 @@ class RayPPOTrainer:
                             self_distillation_batch, self_distillation_metrics = self_distillation_data
                             batch = batch.union(self_distillation_batch)
                             metrics.update(self_distillation_metrics)
-
-                        print(f"{list(reward_extra_infos_dict.keys())=}")
-                        if reward_extra_infos_dict:
-                            batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
 
                         # compute rewards. apply_kl_penalty if available
                         if self.config.algorithm.use_kl_in_reward:

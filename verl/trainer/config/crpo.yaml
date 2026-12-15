@@ -73,7 +73,6 @@ actor_rollout_ref:
       weight_decay: 0.01
     fsdp_config:
       wrap_policy:
-        # transformer_layer_cls_to_wrap: None
         min_num_params: 0
       param_offload: False
       optimizer_offload: False
@@ -81,9 +80,7 @@ actor_rollout_ref:
       reshard_after_forward: True
       fsdp_size: -1
 
-    # =========================================================================
     # CRPO-specific configuration
-    # =========================================================================
     policy_loss:
       loss_mode: crpo
       clip_cov_ratio: 0.0002
@@ -93,19 +90,16 @@ actor_rollout_ref:
       ppo_kl_coef: 0.1
 
     crpo:
-      entropy_deviation_threshold: 0.5
-      temperature: 0.1
-      alpha: 1.0
-      full_logit_distillation: true
+      entropy_deviation_threshold: 0.3
+      temperature: 1.0
       distillation_topk: 100
       distillation_add_tail: true
       teacher_regularization: ema
-      teacher_update_rate: 0.05
+      teacher_update_rate: 0.1
       combine_grpo: false
-      crpo_weight: 1.0
+      crpo_weight: 5.0
       grpo_weight: 1.0
       grpo_clip_ratio: 0.2
-      grpo_clip_ratio_c: 3.0
 
     self_distillation:
       success_reward_threshold: 1.0
@@ -136,7 +130,6 @@ actor_rollout_ref:
       param_offload: False
       reshard_after_forward: True
       wrap_policy:
-        # transformer_layer_cls_to_wrap: None
         min_num_params: 0
     use_torch_compile: ${actor_rollout_ref.actor.use_torch_compile}
     log_prob_micro_batch_size: null
@@ -219,7 +212,6 @@ critic:
       offload_policy: False
       reshard_after_forward: True
       wrap_policy:
-        # transformer_layer_cls_to_wrap: None
         min_num_params: 0
       fsdp_size: -1
     lora_rank: 0
