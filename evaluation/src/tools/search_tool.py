@@ -80,7 +80,7 @@ class BingSearchTool(BaseTool):
             except requests.exceptions.RequestException as e:
                 error_cnt += 1
                 print(
-                    f"error_cnt: {error_cnt}, Error occurred during Bing Web Search request: {e}, payload: {payload}"
+                    f"error_cnt: {error_cnt}, Bing Web Search request failed: {type(e).__name__}"
                 )
                 time.sleep(5)
         return None

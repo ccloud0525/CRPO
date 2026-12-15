@@ -1,6 +1,10 @@
 from abc import ABC, abstractmethod
 
 
+class ToolExecutionError(Exception):
+    """A terminal tool failure whose message should be shown to the model."""
+
+
 class BaseTool(ABC):
     """抽象基类，为所有工具定义通用接口"""
     

@@ -13,55 +13,28 @@
 # limitations under the License.
 
 import concurrent.futures
-import importlib
 import logging
+import math
 import os
-import time
 import random
-from copy import deepcopy
-from typing import Dict, List, Counter
+from collections import Counter
+from copy import copy, deepcopy
+from typing import Dict, List
 
 import numpy as np
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 from tensordict import TensorDict
 
 from verl import DataProto
 from verl.third_party.vllm import vllm_version
 from verl.utils.debug import GPUMemoryLogger
-from verl.utils.torch_functional import get_response_mask, pad_sequence_to_length
-from verl.workers.rollout.tools.base_tool import BaseTool
+from verl.workers.agent.tools.tool_executor import ToolExecutor
+from verl.workers.rollout.tool_response import pack_tool_responses
 from verl.workers.rollout.vllm_rollout.vllm_rollout_spmd import vLLMRollout, _pre_process_inputs, _repeat_interleave
-import math
+
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
-
-
-def _load_tool_from_config(tool_config: DictConfig) -> BaseTool:
-    """Dynamically loads a tool from its configuration."""
-    module_path, class_name = tool_config.class_path.rsplit('.', 1)
-    try:
-        module = importlib.import_module(module_path)
-        
-        tool_class = getattr(module, class_name)
-        
-        tool_params = OmegaConf.to_container(tool_config.get('params', {}), resolve=True)
-        
-        tool_instance = tool_class(**tool_params)
-        
-        return tool_instance
-    except ImportError as e:
-        logger.error(f"Failed to import module {module_path}: {e}")
-        raise
-    except AttributeError as e:
-        logger.error(f"Failed to find class {class_name} in module {module_path}: {e}")
-        raise
-    except TypeError as e:
-        logger.error(f"Failed to instantiate {class_name} with provided parameters: {e}")
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error loading tool from {tool_config.class_path}: {e}")
-        raise
 
 
 class vLLMRolloutWithTools(vLLMRollout):
@@ -86,33 +59,13 @@ class vLLMRolloutWithTools(vLLMRollout):
         self.entropy_weight = self.config.get("entropy_weight", 0.5)
         
         # 从配置中获取工具设置
-        tools_config = self.config.get("tools", OmegaConf.create({}))
-
-        # 获取工具通用配置
+        tools_config = self.config.get("tools", {})
         self.tool_call_limit = tools_config.get("call_limit", 5)
         self.max_tool_workers = tools_config.get("max_workers", 64)
-        self.tool_timeout = tools_config.get("timeout", 120)
-
-        # 其他可能的工具通用配置
-        self.tool_retry_count = tools_config.get("retry_count", 3)
-        self.tool_verbose_logging = tools_config.get("verbose_logging", False)
-
-        
-        self.tools: Dict[str, BaseTool] = {}
-        if "tool_instances" in tools_config:
-            for tool_name, tool_config in tools_config.tool_instances.items():
-                logger.info(f"Loading tool '{tool_name}' from {tool_config.class_path}")
-                try:
-                    tool_instance = _load_tool_from_config(tool_config)
-                    self.tools[tool_instance.trigger_tag] = tool_instance
-                except Exception as e:
-                    logger.error(f"Could not initialize tool '{tool_name}'. Please check your configuration. Error: {e}")
-                    if tools_config.get("fail_on_error", False):
-                        raise
-
-        self.stop_sequences = [f"</{tag}>" for tag in self.tools.keys()]
-        self.logprobs = 10 # entropy
-        self.initial_entropy_dict = {}  # record initial entropy of active indice
+        self.tool_executor = ToolExecutor(tools_config)
+        self.tools = self.tool_executor.tools
+        self.stop_sequences = self.tool_executor.stop_sequences
+        self.logprobs = 10
 
         if not self.tools:
             logger.warning(
@@ -121,53 +74,8 @@ class vLLMRolloutWithTools(vLLMRollout):
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.max_tool_workers)
 
     def __del__(self):
-        self.executor.shutdown(wait=False)
-
-    def _extract_content(self, text: str, tag: str) -> str:
-        """Extracts content from within the last <tag>...</tag> block."""
-        try:
-            start_tag = f"<{tag}>"
-            end_tag = f"</{tag}>"
-            end_pos = text.rindex(end_tag)
-            start_pos = text.rindex(start_tag, 0, end_pos)
-            return text[start_pos + len(start_tag):end_pos].strip()
-        except ValueError:
-            logger.warning(
-                f"Could not extract content for tag '{tag}' from text: {text}")
-            return ""
-
-    def _execute_tool_with_retry(self, tool, content):
-        retry_count = 0
-        start_time = time.time()
-        success = False
-        
-        while retry_count < self.tool_retry_count:
-            try:
-                result_text = tool.execute(content)
-                if result_text:
-                    success = True
-                    execution_time = time.time() - start_time
-                    return {
-                        "success": True,
-                        "retry_count": retry_count,
-                        "execution_time": execution_time,
-                        "result": result_text
-                    }
-                else:
-                    logger.warning(f"Tool({tool.trigger_tag}) returned empty output. Retrying {retry_count + 1}/{self.tool_retry_count}")
-                    retry_count += 1
-            except Exception as e:
-                logger.error(f"Tool({tool.trigger_tag}) execution failed. Retrying {retry_count + 1}/{self.tool_retry_count}: {e}")
-                retry_count += 1
-        
-        execution_time = time.time() - start_time
-        logger.warning(f"Tool({tool.trigger_tag}) execution failed after {self.tool_retry_count} retries. Appending EOS.")
-        return {
-            "success": False,
-            "retry_count": retry_count,
-            "execution_time": execution_time,
-            "result": ""
-        }
+        if hasattr(self, "executor"):
+            self.executor.shutdown(wait=False)
 
     def _calc_entropy(self, logprobs):
             if not logprobs:
@@ -185,7 +93,6 @@ class vLLMRolloutWithTools(vLLMRollout):
         input_ids = prompts.batch['input_ids']
         attention_mask = prompts.batch['attention_mask']
         position_ids = prompts.batch['position_ids']
-        eos_token_id = self.tokenizer.eos_token_id
         batch_size = input_ids.size(0)
         
         # 初始化工具调用统计信息
@@ -228,6 +135,8 @@ class vLLMRolloutWithTools(vLLMRollout):
         
         # fix oov error
         kwargs["allowed_token_ids"] = list(self.tokenizer.get_vocab().values())
+        entropy_norm_factor = math.log(len(kwargs["allowed_token_ids"]))
+        initial_entropy_dict = {}
 
         with self.update_sampling_params(**kwargs):
             num_samples = self.sampling_params.n
@@ -240,7 +149,6 @@ class vLLMRolloutWithTools(vLLMRollout):
             initial_rollouts = min(initial_rollouts, num_samples)  # 但不超过num_samples
 
             curr_inputs = []
-            init_inputs = []
             result_masks = []
             call_counters = []
             active_indices = []
@@ -249,7 +157,6 @@ class vLLMRolloutWithTools(vLLMRollout):
             for i, ids in enumerate(prompt_token_ids_list):
                 for _ in range(initial_rollouts):
                     curr_inputs.append(ids.copy())
-                    init_inputs.append(ids.copy())
                     result_masks.append([])
                     call_counters.append(0)
                     active_indices.append(len(curr_inputs) - 1)
@@ -263,26 +170,24 @@ class vLLMRolloutWithTools(vLLMRollout):
 
             while active_indices:
                 active_prompts = [curr_inputs[i] for i in active_indices]
-                logger.debug(f"rollouts_per_sample: {rollouts_per_sample}")
-                logger.debug(f"active_indices: {active_indices}")
-                logger.debug(f"active_prompts: {active_prompts}")
-
-                # Update max_tokens for each active sample
-                with self.update_sampling_params(
-                    n=1,
-                    stop=self.stop_sequences,
-                    max_tokens=max(1, max((max_len - (len(curr_inputs[i]) - len(init_inputs[i])) for i in active_indices))),
-                    detokenize=True,
-                    logprobs = self.logprobs
-                ):
+                # Tool observations have different lengths. A batch-wide maximum can
+                # otherwise execute calls that are outside a shorter row's budget.
+                with self.update_sampling_params(n=1, stop=self.stop_sequences, detokenize=True, logprobs=self.logprobs):
+                    by_budget = {}
+                    sampling_params = []
+                    for idx in active_indices:
+                        remaining = max_len - len(result_masks[idx])
+                        if remaining not in by_budget:
+                            params = copy(self.sampling_params)
+                            params.max_tokens = remaining
+                            by_budget[remaining] = params
+                        sampling_params.append(by_budget[remaining])
                     outputs = self.inference_engine.generate(
                         prompt_token_ids=active_prompts,
-                        sampling_params=self.sampling_params,
-                        use_tqdm=False
+                        sampling_params=sampling_params,
+                        use_tqdm=False,
                     )
-                # Track entropy changes relative to each rollout's initial generation.
-                vocab_size = len(self.tokenizer.get_vocab())
-                entropy_norm_factor = math.log(vocab_size)
+                # Track entropy changes relative to this rollout's first generation.
                 current_entropy_dict = {}
                 for i, out_idx in enumerate(active_indices):
                     output = outputs[i]
@@ -301,8 +206,7 @@ class vLLMRolloutWithTools(vLLMRollout):
                     else:
                         entropy = 0.0
                     current_entropy_dict[out_idx] = entropy
-                    if out_idx not in self.initial_entropy_dict:
-                        self.initial_entropy_dict[out_idx] = entropy
+                    initial_entropy_dict.setdefault(out_idx, entropy)
 
                 tool_requests: Dict[str, List[Dict]] = {tag: [] for tag in self.tools}
                 next_active_indices = []
@@ -310,35 +214,18 @@ class vLLMRolloutWithTools(vLLMRollout):
                 for i, out_idx in enumerate(active_indices):
                     output = outputs[i]
                     generated_tokens = output.outputs[0].token_ids
-                    
-
-
-
                     curr_inputs[out_idx].extend(generated_tokens)
                     result_masks[out_idx].extend([1] * len(generated_tokens))
+                    if len(result_masks[out_idx]) >= max_len:
+                        continue
 
                     finish_reason = output.outputs[0].finish_reason
                     stop_reason = output.outputs[0].stop_reason
-
-
-
-                    is_tool_call = finish_reason == 'stop' and stop_reason in self.stop_sequences
-                    
-                    decoded_text = self.tokenizer.decode(generated_tokens, skip_special_tokens=True)
-                    logger.debug(f"  Sample {out_idx} output:")
-                    logger.debug(f"  Token IDs: {generated_tokens}")
-                    logger.debug(f"  Text: {decoded_text}")
-                    logger.debug(f"  Finish reason: {finish_reason}")
-                    logger.debug(f"  Stop reason: {stop_reason}")
-                    logger.debug(f"  Is tool call: {is_tool_call}")
-                    logger.debug(f"  Tool: {stop_reason.strip('</>') if is_tool_call else 'No tool call'}")
-
-                    if is_tool_call:
+                    if finish_reason == "stop" and stop_reason in self.stop_sequences:
                         tag = stop_reason.strip("</>")
                         if call_counters[out_idx] < self.tool_call_limit:
                             call_counters[out_idx] += 1
-                            full_text = self.tokenizer.decode(curr_inputs[out_idx])
-                            content = self._extract_content(full_text, tag)
+                            content = self.tool_executor.extract_content(self.tokenizer, generated_tokens, tag)
                             if content:
                                 tool_requests[tag].append({"index": out_idx, "content": content})
                                 next_active_indices.append(out_idx)
@@ -346,17 +233,10 @@ class vLLMRolloutWithTools(vLLMRollout):
                                 tool_metrics["tools/total_calls"] += 1
                                 calls_per_tool[tag] += 1
                         else:
-                            logger.warning(f"Tool call limit reached for sample {out_idx}. Appending EOS.")
-                            curr_inputs[out_idx].append(eos_token_id)
-                            result_masks[out_idx].append(1)
+                            logger.warning(f"Tool call limit reached for sample {out_idx}.")
                             tool_metrics["tools/call_limit_reached_count"] += 1
-
-                    elif finish_reason == 'length':
-                        if len(curr_inputs[out_idx]) - len(init_inputs[out_idx]) < max_len:
-                            next_active_indices.append(out_idx)
-
-                    elif finish_reason == 'stop':  # EOS
-                        pass
+                    elif finish_reason == "length" and generated_tokens:
+                        next_active_indices.append(out_idx)
 
                 if any(tool_requests.values()):
                     logger.info(f"Processing tool requests: {sum(len(reqs) for reqs in tool_requests.values())} total requests")
@@ -367,8 +247,7 @@ class vLLMRolloutWithTools(vLLMRollout):
                         logger.debug(f"Processing {len(requests)} requests for tool '{tag}'")
                         tool = self.tools[tag]
                         for req in requests:
-                            logger.debug(f"Submitting tool request: tool={tag}, idx={req['index']}, content={req['content']}")
-                            future = self.executor.submit(self._execute_tool_with_retry, tool, req["content"])
+                            future = self.executor.submit(self.tool_executor.execute_with_retry, tool, req["content"])
                             futures[future] = {"index": req["index"], "tag": tag}
 
                     total_futures = len(futures)
@@ -380,7 +259,7 @@ class vLLMRolloutWithTools(vLLMRollout):
                         idx = fut_info["index"]
                         tag = fut_info["tag"]
                         try:
-                            result = future.result(timeout=self.tool_timeout)
+                            result = future.result()
                             # 解析工具执行结果
                             success = result["success"]
                             retry_count = result["retry_count"]
@@ -394,8 +273,7 @@ class vLLMRolloutWithTools(vLLMRollout):
                                 logger.info(f"Tool({tag}) for sample {idx} completed successfully in {execution_time:.2f}s, result length: {len(result_text)}")
                             else:
                                 tool_metrics["tools/failed_calls"] += 1
-                                result_text = f"Tool({tag}) returned empty output."
-                                logger.warning(f"Tool({tag}) for sample {idx} failed after {retry_count} retries, execution time: {execution_time:.2f}s")
+                                logger.warning(f"Tool({tag}) for sample {idx} failed, execution time: {execution_time:.2f}s")
                             
                             tool_metrics["tools/total_execution_time"] += execution_time
                             tool_metrics["tools/max_execution_time"] = max(tool_metrics["tools/max_execution_time"], execution_time)
@@ -405,12 +283,6 @@ class vLLMRolloutWithTools(vLLMRollout):
                             # 更新每个工具的时间统计
                             total_time_per_tool[tag] += execution_time
                             
-                            if not result_text:
-                                result_text = f"Tool({tag}) returned empty output."
-                                logger.warning(f"Tool({tag}) for sample {idx} returned empty output, execution time: {execution_time:.2f}s")
-                            else:
-                                logger.debug(f"Tool({tag}) result: {result_text}")
-                                
                         except Exception as e:
                             logger.error(f"Tool({tag}) execution failed for sample {idx}: {e}")
                             result_text = f"Error: Tool({tag}) execution failed with message: {e}"
@@ -418,21 +290,18 @@ class vLLMRolloutWithTools(vLLMRollout):
                         
                         logger.debug(f"Tool completion progress: {completed_futures}/{total_futures} ({completed_futures/total_futures*100:.1f}%)")
                         formatted_result = f" <result>\n{result_text}\n</result>"
-                        result_tokens = self.tokenizer.encode(formatted_result)
+                        result_tokens = self.tokenizer.encode(formatted_result, add_special_tokens=False)
                         logger.debug(f"Result for tool({tag}), sample {idx} tokenized to {len(result_tokens)} tokens")
                         curr_inputs[idx].extend(result_tokens)
                         result_masks[idx].extend([0] * len(result_tokens))
 
                 final_active_indices = []
                 for idx in next_active_indices:
-                    response_len = len(curr_inputs[idx]) - len(init_inputs[idx])
-                    if response_len < max_len:
+                    if len(result_masks[idx]) < max_len:
                         final_active_indices.append(idx)
                 
                 # Apply beam search: split active samples into multiple branches
-                new_indices = []
                 new_inputs = []
-                new_init_inputs = []
                 new_result_masks = []
                 new_call_counters = []
                 new_sample_origins = []  # 记录每个新分支对应的原始样本
@@ -466,7 +335,7 @@ class vLLMRolloutWithTools(vLLMRollout):
                             # Increase branching probability when entropy rises.
                             
                             entropy_now = current_entropy_dict.get(source_idx, 0.0)
-                            entropy_init = self.initial_entropy_dict.get(source_idx, 0.0)
+                            entropy_init = initial_entropy_dict[source_idx]
                             entropy_delta = entropy_now - entropy_init
                             prob = random.random() - self.entropy_weight * entropy_delta
                     
@@ -474,7 +343,6 @@ class vLLMRolloutWithTools(vLLMRollout):
                             if prob > self.branch_probability: 
                                 continue
                             new_inputs.append(curr_inputs[source_idx].copy())
-                            new_init_inputs.append(init_inputs[source_idx].copy())
                             new_result_masks.append(result_masks[source_idx].copy())
                             new_call_counters.append(call_counters[source_idx])
                             new_sample_origins.append(orig_sample)
@@ -492,13 +360,8 @@ class vLLMRolloutWithTools(vLLMRollout):
                         if branches_to_add <= 0:
                             continue
                             
-                        # Use first index of this sample as template
-                        source_idx = sample_to_indices[orig_sample][0]
-                        
-                        # Create new branches
                         for _ in range(branches_to_add):
-                            new_inputs.append(init_inputs[source_idx].copy())
-                            new_init_inputs.append(init_inputs[source_idx].copy())
+                            new_inputs.append(prompt_token_ids_list[orig_sample].copy())
                             new_result_masks.append([])
                             new_call_counters.append(0)
                             new_sample_origins.append(orig_sample)  # 记录原始样本
@@ -508,7 +371,6 @@ class vLLMRolloutWithTools(vLLMRollout):
                 if new_inputs:
                     start_idx = len(curr_inputs)
                     curr_inputs.extend(new_inputs)
-                    init_inputs.extend(new_init_inputs)
                     result_masks.extend(new_result_masks)
                     call_counters.extend(new_call_counters)
                     
@@ -522,55 +384,13 @@ class vLLMRolloutWithTools(vLLMRollout):
                 
                 active_indices = final_active_indices
 
-            # 确保所有序列不超过max_len
-            for idx in range(len(curr_inputs)):
-                response_len = len(curr_inputs[idx]) - len(init_inputs[idx])
-                if response_len > max_len:
-                    offset = len(init_inputs[idx])
-                    curr_inputs[idx] = curr_inputs[idx][:offset + max_len]
-                    result_masks[idx] = result_masks[idx][:max_len]
-            
-            # Reorganize outputs to match original batch structure and select up to num_samples per sample
-            output_sequences = []
-            output_result_masks = []
-            for i in range(batch_size):
-                # Get all indices for this sample
-                sample_indices = sample_to_indices.get(i, [])
-                # Ensure we have exactly num_samples outputs per sample
-                selected_indices = sample_indices[:num_samples]
-                
-                # If we have fewer rollouts than requested, duplicate the last one
-                while len(selected_indices) < num_samples:
-                    if selected_indices:
-                        selected_indices.append(selected_indices[-1])
-                    else:
-                        break  # Should not happen but just in case
-                        
-                # Extract outputs for selected indices
-                for idx in selected_indices:
-                    output_sequences.append(curr_inputs[idx][len(prompt_token_ids_list[i]):])
-                    output_result_masks.append(result_masks[idx])
+            response, loss_mask, response_attention_mask = pack_tool_responses(
+                prompt_token_ids_list, sample_to_indices, curr_inputs, result_masks,
+                num_samples=num_samples, max_length=max_len, pad_token_id=self.pad_token_id,
+                device=input_ids.device, attention_dtype=attention_mask.dtype,
+            )
 
-            padded_response_list = []
-            padded_result_mask_list = []
-            for output_ids, result_mask in zip(output_sequences, output_result_masks):
-                logger.debug(f"len(output_ids): {len(output_ids)}, len(result_mask): {len(result_mask)}, output_ids: {output_ids}, result_mask: {result_mask}")
-                
-                assert len(output_ids) == len(result_mask), f"output_ids: {len(output_ids)}, result_mask: {len(result_mask)}"
-                
-                response = torch.tensor(output_ids)
-                response = pad_sequence_to_length(response, self.config.response_length, self.pad_token_id)
-                
-                result_mask_tensor = torch.tensor(result_mask)
-                result_mask_tensor = pad_sequence_to_length(result_mask_tensor, self.config.response_length, 0)
-                
-                padded_response_list.append(response)
-                padded_result_mask_list.append(result_mask_tensor)
-            
-            response = torch.stack(padded_response_list, dim=0).to(input_ids.device)
-            loss_mask = torch.stack(padded_result_mask_list, dim=0).to(input_ids.device)
-            
-            non_tensor_batch = deepcopy(prompts.non_tensor_batch)
+            non_tensor_batch = prompts.non_tensor_batch.copy()
             if num_samples > 1 and do_sample:
                 input_ids = _repeat_interleave(input_ids, num_samples)
                 attention_mask = _repeat_interleave(attention_mask, num_samples)
@@ -596,10 +416,7 @@ class vLLMRolloutWithTools(vLLMRollout):
 
             final_position_ids = torch.cat([position_ids, response_position_ids], dim=-1)
 
-            response_attention_mask = get_response_mask(response_id=response, eos_token=eos_token_id, dtype=attention_mask.dtype)
             final_attention_mask = torch.cat((attention_mask, response_attention_mask), dim=-1)
-
-            loss_mask = loss_mask * response_attention_mask
 
             # 计算平均执行时间
             if tool_metrics["tools/total_calls"] > 0:

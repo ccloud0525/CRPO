@@ -37,6 +37,11 @@ TRAIN_BATCH_SIZE=128                # Training batch size
 PPO_MINI_BATCH_SIZE=16              # PPO mini-batch size
 MAX_PROMPT_LENGTH=1536              # Maximum prompt length
 MAX_RESPONSE_LENGTH=4096            # Maximum response length
+MAX_REPROMPT_LEN=10240              # Maximum privileged teacher prompt length
+PPO_MAX_TOKENS=$((2 * (MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH)))
+if (( MAX_REPROMPT_LEN + MAX_RESPONSE_LENGTH > PPO_MAX_TOKENS )); then
+    PPO_MAX_TOKENS=$((MAX_REPROMPT_LEN + MAX_RESPONSE_LENGTH))
+fi
 
 # Data file paths
 TRAIN_FILES="<your_path_to_CRPO>/datasets/reasoning/train_10k.parquet"
@@ -57,7 +62,7 @@ Entropy_weight=0.2
 ENABLE_MULTI_TURN=False
 COMBINE_GRPO="${COMBINE_GRPO:-False}" # Set True to train CRPO* with GRPO
 # Rollout tools
-SEARCH_CACHE_PATH="search_cache/search_cache.json"
+SEARCH_CACHE_PATH="${SEARCH_CACHE_PATH:-${PARENT_DIR}/search_cache/search_cache.json}"
 
 # Reward model settings
 REWARD_MANAGER="naive"              # Reward manager type
@@ -74,10 +79,9 @@ SAVE_PATH="<your_path_to_CRPO>/ckpt/${EXPERIMENT_NAME}"
 ROLLOUT_SAVE_PATH="${SAVE_PATH}/rollout"
 
 # WandB settings
-export WANDB_MODE=offline
-export WANDB_DIR="<your_path_to_CRPO>/wandb"
+export WANDB_MODE="${WANDB_MODE:-offline}"
+export WANDB_DIR="${WANDB_DIR:-${PARENT_DIR}/wandb}"
 mkdir -p "$WANDB_DIR"
-SEARCH_CLASS_PATH="verl.workers.agent.tools.search_tool.BingSearchTool"
 
 # Create save directory
 if [ ! -d "$SAVE_PATH" ]; then
@@ -109,7 +113,8 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.ppo_mini_batch_size="${PPO_MINI_BATCH_SIZE}" \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.actor.use_dynamic_bsz=True \
-    actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$((2*(MAX_PROMPT_LENGTH+MAX_RESPONSE_LENGTH))) \
+    actor_rollout_ref.actor.self_distillation.max_reprompt_len="${MAX_REPROMPT_LEN}" \
+    actor_rollout_ref.actor.ppo_max_token_len_per_gpu="${PPO_MAX_TOKENS}" \
     actor_rollout_ref.actor.use_kl_loss=False \
     actor_rollout_ref.actor.policy_loss.loss_mode=crpo \
     actor_rollout_ref.actor.crpo.combine_grpo="${COMBINE_GRPO}" \
@@ -126,7 +131,6 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.branch_probability="${BRANCH_PROBABILITY}" \
     actor_rollout_ref.rollout.entropy_weight="${Entropy_weight}" \
     actor_rollout_ref.rollout.tools.tool_instances.search.params.cache_file="${SEARCH_CACHE_PATH}" \
-    actor_rollout_ref.rollout.tools.tool_instances.search.class_path="${SEARCH_CLASS_PATH}" \
     actor_rollout_ref.rollout.multi_turn.enable="${ENABLE_MULTI_TURN}" \
     actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=$((4*(MAX_PROMPT_LENGTH+MAX_RESPONSE_LENGTH))) \
     actor_rollout_ref.ref.fsdp_config.param_offload=False \

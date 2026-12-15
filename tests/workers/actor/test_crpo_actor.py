@@ -233,6 +233,21 @@ def test_mixture_weight_only_scales_combined_crpo(cpu_actor_runtime, combine):
         torch.testing.assert_close(actual, expected, rtol=2e-9, atol=2e-10)
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_actor_intersects_loss_mask_with_padding_and_ignores_extreme_tool_ratios(cpu_actor_runtime, dynamic):
+    data = make_data()
+    reference = make_actor(config=make_config(dynamic=dynamic))
+    reference.update_policy(data)
+    data.batch["loss_mask"][1, 1:] = 1
+    data.batch["old_log_probs"][0, 1] = -1000.0
+    data.batch["old_log_probs"][1, 1:] = -1000.0
+    actor = make_actor(config=make_config(dynamic=dynamic))
+    metrics = actor.update_policy(data)
+    for actual, expected in zip(actor.actor_module.parameters(), reference.actor_module.parameters()):
+        torch.testing.assert_close(actual, expected)
+    assert all(np.isfinite(values).all() for values in metrics.values())
+
+
 def test_dropout_replay_matches_stochastic_direct_gradient_and_rng(cpu_actor_runtime):
     data = make_data()
     config = make_config(micro_size=1)
@@ -371,8 +386,21 @@ def test_dynamic_partition_accounts_for_longer_teacher_contexts(cpu_actor_runtim
     actor = make_actor(config=make_config(dynamic=True))
     actor.update_policy(data)
     assert all(input_ids.size(0) == 1 for _, _, input_ids, _ in actor.teacher_module.calls)
-    with pytest.raises(AssertionError, match="max_token_len"):
+    with pytest.raises(ValueError, match="max_token_len"):
         rearrange_micro_batches(data.batch, max_token_len=8, seq_len_effective=token_cost)
+
+
+def test_indivisible_teacher_costs_respect_hard_budget_and_pipeline_count():
+    batch = make_data().batch
+    costs = torch.tensor([6, 6, 6, 2])
+    for multiple in (None, 2):
+        micros, partitions = rearrange_micro_batches(batch, 10, seq_len_effective=costs, num_batches_divided_by=multiple)
+        assert sorted(i for part in partitions for i in part) == list(range(4))
+        assert all(costs[part].sum() <= 10 for part in partitions)
+        if multiple:
+            assert len(micros) % multiple == 0
+        for micro, indices in zip(micros, partitions):
+            torch.testing.assert_close(micro["responses"], batch["responses"][indices])
 
 
 def _distributed_actor_worker(rank, rendezvous):
@@ -384,6 +412,14 @@ def _distributed_actor_worker(rank, rendezvous):
         _crpo_check_groups_on_rank(np.asarray(["same", "same"], dtype=object))
         set_ulysses_sequence_parallel_group(None)
         data = make_data()
+        costs = torch.tensor([6, 6, 6, 2] if rank == 0 else [2, 2, 2, 2])
+        _, parts = rearrange_micro_batches(data.batch, 10, seq_len_effective=costs)
+        assert all(costs[part].sum() <= 10 for part in parts)
+        counts = [None, None]
+        dist.all_gather_object(counts, len(parts))
+        assert counts[0] == counts[1]
+        with pytest.raises(ValueError, match="max_token_len"):
+            rearrange_micro_batches(data.batch, 5, seq_len_effective=costs)
         data.batch["self_distillation_mask"].zero_()
         # The second DP rank has no supervised positions but participates in DDP.
         data.batch["loss_mask"][2:].zero_()

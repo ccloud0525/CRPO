@@ -19,7 +19,9 @@ from verl.trainer.ppo.ray_trainer import (
     compute_response_mask,
 )
 from verl.trainer.ppo.reward import compute_reward
+from verl.utils.tracking import config_for_logging
 from verl.workers.reward_manager.naive import NaiveRewardManager
+from verl.workers.reward_manager.prime import PrimeRewardManager
 
 
 @pytest.fixture
@@ -120,6 +122,33 @@ def _teacher_batch(trainer):
     return batch
 
 
+def test_logging_does_not_publish_resolved_search_credentials(trainer, monkeypatch):
+    monkeypatch.setenv("BRIGHTDATA_API_KEY", "private-search-credential")
+    monkeypatch.setenv("BRIGHTDATA_ZONE", "test-zone")
+    OmegaConf.resolve(trainer.config)
+    logged = config_for_logging(trainer.config)
+    assert "private-search-credential" not in json.dumps(logged)
+    params = trainer.config.actor_rollout_ref.rollout.tools.tool_instances.search.params
+    assert params.api_key == "private-search-credential"
+    assert logged["actor_rollout_ref"]["rollout"]["tools"]["tool_instances"]["search"]["params"]["zone"] == "test-zone"
+
+
+def test_reward_manager_errors_are_not_retried_without_metadata(trainer):
+    batch = _teacher_batch(trainer)
+    calls = []
+
+    def broken_reward(data, return_dict=False):
+        calls.append(return_dict)
+        raise RuntimeError("scoring failed")
+
+    with pytest.raises(RuntimeError, match="scoring failed"):
+        compute_reward(batch, broken_reward)
+    assert len(calls) == 1
+    scores, extra = compute_reward(batch, PrimeRewardManager(trainer.tokenizer, 0))
+    torch.testing.assert_close(scores, batch.batch["rm_scores"])
+    assert extra == {}
+
+
 def test_balancing_precomputed_rewards_feedback_and_teacher_context_stay_aligned(trainer):
     batch = _teacher_batch(trainer)
     batch.reorder(torch.tensor([2, 0, 3, 1]))
@@ -196,6 +225,10 @@ def test_crpo_accepts_static_dynamic_and_sequence_parallel_configs(trainer, dyna
 
 @pytest.mark.parametrize("path,value,message", [
     ("actor_rollout_ref.actor.self_distillation", None, "self_distillation"),
+    ("actor_rollout_ref.actor.crpo", None, "actor.crpo"),
+    ("actor_rollout_ref.actor.crpo.teacher_regularization", "eam", "teacher_regularization"),
+    ("actor_rollout_ref.actor.crpo.teacher_update_rate", 1.2, "teacher_update_rate"),
+    ("actor_rollout_ref.model.use_fused_kernels", True, "use_fused_kernels"),
     ("data.return_raw_chat", False, "return_raw_chat"),
     ("algorithm.use_pf_ppo", True, "pf_ppo"),
     ("actor_rollout_ref.actor.use_kl_loss", True, "frozen-reference KL"),

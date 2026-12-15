@@ -14,7 +14,6 @@ from .metrics import (
     evaluate_math_prediction,
     evaluate_qa_prediction
 )
-from .llm_evaluator_sds import LLMEvaluator
 
 class Evaluator:
     def __init__(
@@ -55,6 +54,8 @@ class Evaluator:
         # Initialize LLM evaluator if needed
         self.llm_evaluator = None
         if self.use_llm:
+            from .llm_evaluator_sds import LLMEvaluator
+
             self.llm_evaluator = LLMEvaluator(
                 api_base_url=api_base_url,
                 model_name=model_name,
@@ -77,13 +78,10 @@ class Evaluator:
         prediction = item.get('prediction', '')
         output = item.get('output', '')
 
-        # If prediction is empty, extract from the last few lines of output
-        if not prediction:
-            if output:
-                prediction = '\n'.join(output.replace(
-                    "\n\n", "\n").strip().split('\n')[-5:])
-            else:
-                prediction = ''
+        # Only the assistant continuation after the last tool result can be an answer.
+        if not prediction and output:
+            completion = output.rsplit("</result>", 1)[-1]
+            prediction = '\n'.join(completion.replace("\n\n", "\n").strip().split('\n')[-5:])
         
         if not prediction:
             # Return zero metrics if prediction is empty

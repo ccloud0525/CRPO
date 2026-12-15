@@ -166,14 +166,18 @@ class DataParallelPPOActor(BasePPOActor):
             for key in micro_batch["multi_modal_inputs"][0]:
                 multi_modal_inputs[key] = torch.cat([inputs[key] for inputs in micro_batch["multi_modal_inputs"]], dim=0)
 
-        def distribution(logits, support):
+        def distribution(logits, support, labels):
             if support is not None:
                 selected = logits.gather(-1, support)
             elif distill_topk is not None:
                 selected, support = logits.topk(min(distill_topk, logits.size(-1)), dim=-1)
             else:
-                return logits.log_softmax(-1), None
-            return selected - logits.logsumexp(-1, keepdim=True), support
+                full = logits.log_softmax(-1)
+                return full.gather(-1, labels.unsqueeze(-1)).squeeze(-1), full, None
+            # Both the sampled action and the shared top-K use the full vocabulary normalizer.
+            log_z = logits.logsumexp(-1, keepdim=True)
+            action = logits.gather(-1, labels.unsqueeze(-1)) - log_z
+            return action.squeeze(-1), selected - log_z, support
 
         with torch.autocast(device_type=self.device_name, dtype=torch.bfloat16):
             input_ids = micro_batch["input_ids"]
@@ -239,14 +243,9 @@ class DataParallelPPOActor(BasePPOActor):
                     if temperature != 1.0:
                         logits.div_(temperature)
                     if use_distribution:
-                        distribution_log_probs, support = distribution(logits, support)
-                    if use_distribution and support is None:
-                        log_probs = distribution_log_probs.gather(-1, input_ids_rmpad_rolled.unsqueeze(-1)).squeeze(-1)
+                        log_probs, distribution_log_probs, support = distribution(logits, support, input_ids_rmpad_rolled)
                     else:
-                        log_probs = logprobs_from_logits(
-                            logits, input_ids_rmpad_rolled,
-                            inplace_backward=not (calculate_entropy or use_distribution),
-                        )
+                        log_probs = logprobs_from_logits(logits, input_ids_rmpad_rolled, inplace_backward=not calculate_entropy)
                     if calculate_entropy:
                         entropy_rmpad = (
                             self.compute_entropy_from_logits(logits)
@@ -290,14 +289,9 @@ class DataParallelPPOActor(BasePPOActor):
                     if temperature != 1.0:
                         logits.div_(temperature)
                     if use_distribution:
-                        distribution_log_probs, support = distribution(logits, support)
-                    if use_distribution and support is None:
-                        log_probs = distribution_log_probs.gather(-1, micro_batch["responses"].unsqueeze(-1)).squeeze(-1)
+                        log_probs, distribution_log_probs, support = distribution(logits, support, micro_batch["responses"])
                     else:
-                        log_probs = logprobs_from_logits(
-                            logits, micro_batch["responses"],
-                            inplace_backward=not (calculate_entropy or use_distribution),
-                        )
+                        log_probs = logprobs_from_logits(logits, micro_batch["responses"], inplace_backward=not calculate_entropy)
                     if calculate_entropy:
                         entropy = (
                             self.compute_entropy_from_logits(logits)
@@ -401,7 +395,7 @@ class DataParallelPPOActor(BasePPOActor):
         teacher_regularization = crpo_cfg.get("teacher_regularization", "ema")
         if teacher_regularization != "ema":
             return
-        update_rate = crpo_cfg.get("teacher_update_rate", 0.05)
+        update_rate = crpo_cfg.get("teacher_update_rate", 0.1)
         if update_rate == 0.0:
             return
         if self.teacher_module is None or self.teacher_module is self.actor_module:
@@ -639,8 +633,9 @@ class DataParallelPPOActor(BasePPOActor):
 
                 responses = mini_batch.batch["responses"].to(device)
                 response_length = responses.size(1)
-                mask_key = "loss_mask" if multi_turn or "loss_mask" in mini_batch.batch else "attention_mask"
-                response_mask = mini_batch.batch[mask_key][:, -response_length:].to(device)
+                response_mask = mini_batch.batch["attention_mask"][:, -response_length:].to(device)
+                if "loss_mask" in mini_batch.batch:
+                    response_mask = response_mask * mini_batch.batch["loss_mask"][:, -response_length:].to(device)
                 crpo_mask = response_mask.float()
                 if "self_distillation_mask" in mini_batch.batch:
                     crpo_mask = crpo_mask * mini_batch.batch["self_distillation_mask"].to(device).unsqueeze(1)
@@ -686,7 +681,7 @@ class DataParallelPPOActor(BasePPOActor):
                     "crpo/crpo_loss": crpo_loss_value,
                     "crpo/positive_ratio": crpo_stats["num_positive"] / max(crpo_stats["num_valid"], 1),
                     "crpo/num_active_groups": crpo_stats["num_groups"],
-                    "crpo/temperature": crpo_cfg.get("temperature", 0.1),
+                    "crpo/temperature": crpo_cfg.get("temperature", 1.0),
                     "crpo/entropy_deviation_threshold": crpo_cfg.get("entropy_deviation_threshold", 0.3),
                 }
                 if valid_mask.any():
@@ -755,7 +750,7 @@ class DataParallelPPOActor(BasePPOActor):
                             sample_loss_value -= entropy_coeff * entropy_value
                             mini_metrics["actor/entropy"] = mini_metrics.get("actor/entropy", 0.0) + entropy_value
                         with torch.no_grad():
-                            log_ratio = log_prob - old_log_prob
+                            log_ratio = (log_prob - old_log_prob).masked_fill(micro_response_mask == 0, 0)
                             ratio = log_ratio.exp()
                             approx_kl = (ratio - 1) - log_ratio
                             clipped = (ratio > (1 + self.config.clip_ratio)) | (ratio < (1 - self.config.clip_ratio))

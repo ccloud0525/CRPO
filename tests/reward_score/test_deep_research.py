@@ -83,9 +83,12 @@ def test_partial_f1_with_tool_bonus_is_not_verified_success():
     assert score["f1_score"] == pytest.approx(0.9)
     assert score["score"] == pytest.approx(1.0)
     assert score["success"] is False
+    assert "partial" in score["reason"]
+    assert "reflect" in score["feedback"]
     complete = compute_score("qa", trajectory(gold, SEARCH + PYTHON), gold)
     assert complete["score"] == pytest.approx(1.1)
     assert complete["success"] is True
+    assert not complete["feedback"]
 
 
 def test_feedback_prioritizes_execution_errors_without_judging_search_contents():

@@ -237,8 +237,8 @@ def rearrange_micro_batches(batch, max_token_len, dp_group=None, num_batches_div
         max_token_len (int): max sum of attention_mask per micro-batch.
         dp_group (optional): torch.distributed group for data-parallel sync.
         num_batches_divided_by (optional): virtual pipeline parallel size, for megatron.
-        same_micro_num_in_dp (bool): if True and dp_group set, pad all ranks to the same count.
-        min_num_micro_batch (int, optional): force at least this many splits (pads empty ones).
+        same_micro_num_in_dp (bool): synchronize the number of splits across DP ranks.
+        min_num_micro_batch (int, optional): force at least this many nonempty splits.
         seq_len_effective (Tensor, optional): per-sample token costs, e.g. the
             larger of student and teacher context lengths for distillation.
 
@@ -247,40 +247,51 @@ def rearrange_micro_batches(batch, max_token_len, dp_group=None, num_batches_div
         List[List[int]]: index lists mapping each micro-batch back to original positions.
     """
     if seq_len_effective is None:
-        max_seq_len = batch["attention_mask"].shape[-1]
-        seq_len_effective = batch["attention_mask"].sum(dim=1)
-    else:
-        max_seq_len = seq_len_effective.max().item()
-    assert max_token_len >= max_seq_len, f"max_token_len must be greater than the sequence length. Got {max_token_len=} and {max_seq_len=}"
-    total_seqlen = seq_len_effective.sum().item()
-    # NOTE: num_microbatches <= batch_size, so take the min of this two.
-    num_micro_batches = min(len(seq_len_effective), ceildiv(total_seqlen, max_token_len))
-    if min_num_micro_batch is not None:
-        # used to support pp
-        num_micro_batches = max(min_num_micro_batch, num_micro_batches)
+        seq_len_effective = batch["attention_mask"].sum(dim=1, dtype=torch.long)
+    lengths = seq_len_effective.long().tolist()
+    max_seq_len = max(lengths)
+    if max_token_len <= 0:
+        raise ValueError("max_token_len must be positive.")
+
+    # ceil(total / budget) is only a lower bound for indivisible sequences.
+    # Keep the usual balanced partitions when they fit, splitting any overflow
+    # before coordinating the number of forward/backward passes across ranks.
+    lower_bound = min(len(lengths), max(1, ceildiv(sum(lengths), max_token_len)))
+    partitions = get_seqlen_balanced_partitions(lengths, lower_bound, equal_size=False)
+    micro_bsz_idx = []
+    for partition in partitions:
+        start = load = 0
+        for pos, idx in enumerate(partition):
+            if pos > start and load + lengths[idx] > max_token_len:
+                micro_bsz_idx.append(partition[start:pos])
+                start = pos
+                load = 0
+            load += lengths[idx]
+        micro_bsz_idx.append(partition[start:] if start else partition)
+
+    num_micro_batches = max(len(micro_bsz_idx), min_num_micro_batch or 1)
+    available = len(lengths)
     if dist.is_initialized() and same_micro_num_in_dp:
         collective_device = "cpu" if dist.get_backend(dp_group) == "gloo" else torch.device(get_device_name(), get_torch_device().current_device())
-        num_micro_batches = torch.tensor([num_micro_batches], device=collective_device)
-        dist.all_reduce(num_micro_batches, op=dist.ReduceOp.MAX, group=dp_group)
-        num_micro_batches = num_micro_batches.cpu().item()
+        limits = torch.tensor([num_micro_batches, max_seq_len, -available], device=collective_device)
+        dist.all_reduce(limits, op=dist.ReduceOp.MAX, group=dp_group)
+        num_micro_batches, max_seq_len, neg_available = limits.tolist()
+        available = -neg_available
+    if max_seq_len > max_token_len:
+        raise ValueError(f"A sequence of {max_seq_len} tokens exceeds max_token_len={max_token_len}.")
     if num_batches_divided_by is not None:
         num_micro_batches = roundup_divisible(num_micro_batches, num_batches_divided_by)
+    if num_micro_batches > available:
+        raise ValueError(f"Cannot form {num_micro_batches} nonempty micro-batches from {available} samples per rank.")
 
-    seq_len_effective = seq_len_effective.tolist()
-    assert num_micro_batches <= len(seq_len_effective)
+    # Splitting, rather than re-packing, preserves the local hard token limit.
+    while len(micro_bsz_idx) < num_micro_batches:
+        largest = max(micro_bsz_idx, key=len)
+        middle = len(largest) // 2
+        micro_bsz_idx.append(largest[middle:])
+        del largest[middle:]
 
-    micro_bsz_idx = get_seqlen_balanced_partitions(seq_len_effective, num_micro_batches, equal_size=False)
-
-    micro_batches = []
-
-    for partition in micro_bsz_idx:
-        curr_micro_batch = []
-        for idx in partition:
-            curr_micro_batch.append(batch[idx : idx + 1])
-        curr_micro_batch = torch.cat(curr_micro_batch)
-
-        micro_batches.append(curr_micro_batch)
-
+    micro_batches = [batch[part[0] : part[-1] + 1] if part[-1] - part[0] + 1 == len(part) else batch[part] for part in micro_bsz_idx]
     return micro_batches, micro_bsz_idx
 
 

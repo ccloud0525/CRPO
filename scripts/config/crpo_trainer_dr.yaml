@@ -197,7 +197,7 @@ actor_rollout_ref:
       timeout: 120
       retry_count: 3
       verbose_logging: true
-      fail_on_error: false
+      fail_on_error: true
       tool_instances:
         python:
           class_path: verl.workers.rollout.tools.python_tool.PythonTool

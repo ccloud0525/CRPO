@@ -33,23 +33,16 @@ class DataLoader:
 
         print(f"Loading dataset from {self.data_path}")
 
-        if (
-            "aime24" in self.data_path
-            or "amc23" in self.data_path
-            or "gsm8k" in self.data_path
-            or "tabmwp" in self.data_path
-            or "gaokao2023en" in self.data_path
-            or "college_math" in self.data_path
-        ):
+        if self.dataset_name in {"aime24", "amc23", "gsm8k", "tabmwp", "gaokao2023en", "college_math"}:
             with open(self.data_path, "r", encoding="utf-8") as f:
                 for line in f:
                     data = json.loads(line)
                     questions.append(data["question"])
                     answer = data["answer"]
-                    if "gsm8k" in self.data_path:
+                    if self.dataset_name == "gsm8k":
                         answer = extract_solution(answer)
                     answers.append(answer)
-        elif "svamp" in self.data_path or "asdiv" in self.data_path:
+        elif self.dataset_name in {"svamp", "asdiv"}:
             with open(self.data_path, "r", encoding="utf-8") as f:
                 for line in f:
                     data = json.loads(line)
@@ -58,23 +51,23 @@ class DataLoader:
                         data["question"] if "question" in data else data["Question"]
                     )
                     answer = data["answer"] if "answer" in data else data["Answer"]
-                    if "asdiv" in self.data_path:
+                    if self.dataset_name == "asdiv":
                         answer = answer.split(" (")[0]
                     questions.append(body + " " + question)
                     answers.append(answer)
-        elif "mawps" in self.data_path:
+        elif self.dataset_name == "mawps":
             with open(self.data_path, "r", encoding="utf-8") as f:
                 for line in f:
                     data = json.loads(line)
                     questions.append(data["input"])
                     answers.append(data["target"])
-        elif "carp_en" in self.data_path:
+        elif self.dataset_name == "carp_en":
             with open(self.data_path, "r", encoding="utf-8") as f:
                 for line in f:
                     data = json.loads(line)
                     questions.append(data["content"])
                     answers.append(data["answer"])
-        elif "minerva_math" in self.data_path:
+        elif self.dataset_name == "minerva_math":
             with open(self.data_path, "r", encoding="utf-8") as f:
                 for line in f:
                     data = json.loads(line)
@@ -86,19 +79,19 @@ class DataLoader:
                         pass
                     questions.append(question)
                     answers.append(answer)
-        elif "olympiadbench" in self.data_path:
+        elif self.dataset_name == "olympiadbench":
             with open(self.data_path, "r", encoding="utf-8") as f:
                 for line in f:
                     data = json.loads(line)
                     questions.append(data["question"])
                     answers.append(data["final_answer"][0])
-        elif "/math/test" in self.data_path or "aime25" in self.data_path:
+        elif self.dataset_name in {"math", "aime25"}:
             with open(self.data_path, "r", encoding="utf-8") as f:
                 for line in f:
                     data = json.loads(line)
                     questions.append(data["problem"])
                     answers.append(data["answer"])
-        elif "gaia" in self.data_path:
+        elif self.dataset_name == "gaia":
             with open(self.data_path, "r", encoding="utf-8") as f:
                 for line in f:
                     data = json.loads(line)

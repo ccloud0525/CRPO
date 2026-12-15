@@ -50,7 +50,7 @@ INFER_MODE=completion_sds   # `completion_sds` (with web browser), 'default' (wi
 
 # VLLM config
 echo "Inference endpoints: $ENDPOINTS"
-API_KEYS=""                     # API keys list, corresponds to endpoints; empty means default "EMPTY"
+# For authenticated endpoints, export space-separated VLLM_API_KEYS in endpoint order.
 DEFAULT_MODEL="Qwen2.5-7B-Instruct"  # Default model name
 
 # Generation parameters
@@ -69,8 +69,8 @@ COUNTS=500                        # Number of samples to process
 
 # Tool configurations
 PYTHON_MAX_CONCURRENT=32                        # Max concurrent Python executor
-BING_API_KEY="${BRIGHTDATA_API_KEY:?Set BRIGHTDATA_API_KEY}"
-BING_ZONE="${BRIGHTDATA_ZONE:?Set BRIGHTDATA_ZONE}"
+: "${BRIGHTDATA_API_KEY:?Set BRIGHTDATA_API_KEY}"
+: "${BRIGHTDATA_ZONE:?Set BRIGHTDATA_ZONE}"
 SEARCH_MAX_RESULTS=10                            # Max number of search results
 SEARCH_RESULT_LENGTH=1000                        # Max length per search result
 BING_REQUESTS_PER_SECOND=32.0                    # Max Bing search requests per second
@@ -111,8 +111,6 @@ CMD=(
     --conda_path "$CONDA_PATH"
     --conda_env "$CONDA_ENV"
     --python_max_concurrent "$PYTHON_MAX_CONCURRENT"
-    --bing_api_key "$BING_API_KEY"
-    --bing_zone "$BING_ZONE"
     --search_max_results "$SEARCH_MAX_RESULTS"
     --search_result_length "$SEARCH_RESULT_LENGTH"
     --bing_requests_per_second "$BING_REQUESTS_PER_SECOND"
@@ -125,10 +123,6 @@ CMD=(
     --url_cache_file "$URL_CACHE_FILE"
     --turns "${turns[@]}"
 )
-if [[ -n "$API_KEYS" ]]; then
-    read -r -a api_keys <<< "$API_KEYS"
-    CMD+=(--api_keys "${api_keys[@]}")
-fi
 if [[ -n "$DATA_PATH" ]]; then
     CMD+=(--data_path "$DATA_PATH")
 fi

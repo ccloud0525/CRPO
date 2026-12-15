@@ -21,9 +21,50 @@ import torch.distributed as dist
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
+from transformers import AutoModelForCausalLM, GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast, Qwen2Config, Qwen2ForCausalLM
 
+from convert_checkpoint_from_verl_to_hf import FSDPModelMerger, ModelMergerConfig
+from scripts import model_merger
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+from verl.utils.checkpoint.fsdp_merger import load_fsdp_state_dict
+
+
+@pytest.mark.parametrize("merger_cls", [FSDPModelMerger, model_merger.FSDPModelMerger])
+def test_export_restores_plain_shards_without_concatenating_replicas(tmp_path, merger_cls):
+    config = Qwen2Config(vocab_size=9, hidden_size=8, intermediate_size=16, num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2, max_position_embeddings=16)
+    reference = Qwen2ForCausalLM(config)
+    reference.save_pretrained(tmp_path / "hf")
+    shards = [{}, {}]
+    for key, value in reference.state_dict().items():
+        for rank in range(2):
+            shards[rank][key] = value.tensor_split(2, dim=0)[rank].clone() if value.ndim == 2 else value
+    for rank, state in enumerate(shards):
+        torch.save(state, tmp_path / f"model_world_size_2_rank_{rank}.pt")
+    merger = merger_cls(ModelMergerConfig(operation="test", backend="fsdp", local_dir=str(tmp_path), hf_model_config_path=str(tmp_path / "hf"), test_hf_dir=str(tmp_path / "hf")))
+    merger.merge_and_save()
+    actual = load_fsdp_state_dict(tmp_path, merger.get_transformers_auto_model_class(), config)
+    for key, expected in reference.state_dict().items():
+        torch.testing.assert_close(actual[key], expected.bfloat16())
+
+
+def test_export_rejects_missing_rank_instead_of_saving_a_partial_model(tmp_path):
+    config = GPT2Config(vocab_size=8, n_positions=8, n_embd=8, n_layer=1, n_head=1)
+    torch.save({"lm_head.weight": torch.ones(4, 8)}, tmp_path / "model_world_size_2_rank_0.pt")
+    with pytest.raises(FileNotFoundError, match="rank_1"):
+        load_fsdp_state_dict(tmp_path, AutoModelForCausalLM, config)
+
+
+def test_export_mixed_dtensor_and_replicated_scalar(checkpoint_models, tmp_path):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard
+
+    mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("fsdp",))
+    local = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    state = {"counter": torch.tensor(7), "weight": DTensor.from_local(local, mesh, [Shard(0)])}
+    torch.save(state, tmp_path / "model_world_size_1_rank_0.pt")
+    actual = load_fsdp_state_dict(tmp_path, AutoModelForCausalLM, checkpoint_models[0].config)
+    torch.testing.assert_close(actual["counter"], state["counter"])
+    torch.testing.assert_close(actual["weight"], local.bfloat16())
 
 
 @pytest.fixture

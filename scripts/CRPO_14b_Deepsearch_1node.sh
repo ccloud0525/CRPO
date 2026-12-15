@@ -38,6 +38,11 @@ TRAIN_BATCH_SIZE=64                # Training batch size
 PPO_MINI_BATCH_SIZE=8              # PPO mini-batch size
 MAX_PROMPT_LENGTH=2000             # Maximum prompt length
 MAX_RESPONSE_LENGTH=6192           # Maximum response length
+MAX_REPROMPT_LEN=10240             # Maximum privileged teacher prompt length
+PPO_MAX_TOKENS=$((2 * (MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH)))
+if (( MAX_REPROMPT_LEN + MAX_RESPONSE_LENGTH > PPO_MAX_TOKENS )); then
+    PPO_MAX_TOKENS=$((MAX_REPROMPT_LEN + MAX_RESPONSE_LENGTH))
+fi
 
 # Data file paths
 TRAIN_FILES="<your_path_to_CRPO>/rl_datasets/hard_search_1k.parquet"
@@ -56,7 +61,7 @@ Entropy_weight=0.2
 ENABLE_MULTI_TURN=False
 COMBINE_GRPO="${COMBINE_GRPO:-False}" # Set True to train CRPO* with GRPO
 # Rollout tools
-SEARCH_CACHE_PATH="<your_path_to_CRPO>/search_cache/search_cache.json"
+SEARCH_CACHE_PATH="${SEARCH_CACHE_PATH:-${PARENT_DIR}/search_cache/search_cache.json}"
 
 # Reward model settings
 REWARD_MANAGER="naive"              # Reward manager type
@@ -72,13 +77,8 @@ TEST_FREQ=5                        # Test frequency
 SAVE_PATH="<your_checkpoint_save_dir>/rl/${EXPERIMENT_NAME}"
 ROLLOUT_SAVE_PATH="${SAVE_PATH}/rollout"
 
-# WandB settings
-
-# Login to WandB (if API key is provided)
-if [[ -n "${WANDB_API_KEY:-}" ]]; then
-    wandb login --relogin "$WANDB_API_KEY"
-    export WANDB_DIR="${SAVE_PATH}"
-fi
+# W&B reads WANDB_API_KEY and WANDB_MODE from the environment.
+export WANDB_DIR="${WANDB_DIR:-${SAVE_PATH}}"
 
 # Create save directory
 if [ ! -d "$SAVE_PATH" ]; then
@@ -111,7 +111,8 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.ppo_mini_batch_size="${PPO_MINI_BATCH_SIZE}" \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.actor.use_dynamic_bsz=True \
-    actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$((2*(MAX_PROMPT_LENGTH+MAX_RESPONSE_LENGTH))) \
+    actor_rollout_ref.actor.self_distillation.max_reprompt_len="${MAX_REPROMPT_LEN}" \
+    actor_rollout_ref.actor.ppo_max_token_len_per_gpu="${PPO_MAX_TOKENS}" \
     actor_rollout_ref.actor.use_kl_loss=False \
     actor_rollout_ref.actor.policy_loss.loss_mode=crpo \
     actor_rollout_ref.actor.crpo.combine_grpo="${COMBINE_GRPO}" \

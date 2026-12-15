@@ -1,26 +1,69 @@
-# CRPO: Contrastive Reinforced Policy Optimization via Privileged Self-Distillation
+<h1 align="center">CRPO</h1>
 
-**Official implementation of the paper accepted at AAAI 2027:** [Contrastive Reinforced Policy Optimization via Privileged Self-Distillation](https://arxiv.org/pdf/2607.28026).
+<p align="center">
+  <strong>Contrastive Reinforced Policy Optimization via Privileged Self-Distillation</strong><br>
+  Official implementation · Accepted at <strong>AAAI 2027</strong>
+</p>
 
-[Paper](https://arxiv.org/pdf/2607.28026) · [Method](#method) · [Training](#training) · [Evaluation](#evaluation) · [Citation](#citation)
+<p align="center">
+  <a href="https://arxiv.org/pdf/2607.28026"><img src="https://img.shields.io/badge/arXiv-2607.28026-B31B1B" alt="Paper PDF: arXiv 2607.28026"></a>
+  <a href="https://github.com/volcengine/verl"><img src="https://img.shields.io/badge/Training-verl-2864B4" alt="Training framework: verl"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-287A5C" alt="License: Apache 2.0"></a>
+</p>
 
-## Introduction
+<p align="center">
+  <a href="https://arxiv.org/pdf/2607.28026">Paper</a> ·
+  <a href="#results">Results</a> ·
+  <a href="#method">Method</a> ·
+  <a href="#setup">Setup</a> ·
+  <a href="#training">Training</a> ·
+  <a href="#evaluation">Evaluation</a> ·
+  <a href="#citation">Citation</a>
+</p>
 
-CRPO trains multi-turn, tool-using language models through contrastive self-distillation. A student solves a task using its ordinary context, while a self-teacher receives privileged feedback from successful rollouts and tool interactions. Instead of imitating the teacher at every position, CRPO ranks the student–teacher entropy gap within each prompt's rollout group and contrasts positive and negative positions. This supplies dense supervision while reducing imitation of predictions dominated by privileged information.
+**When should a language model imitate a teacher that already knows the answer?** CRPO compares a student's uncertainty with that of a self-teacher that can see successful attempts and tool feedback. It uses the difference to decide which token predictions to imitate and which to move away from. **CRPO\*** adds a trajectory-level GRPO reward to the same contrastive objective.
 
-The paper evaluates CRPO and its reward-augmented variant, **CRPO\***, on mathematical reasoning, knowledge-intensive QA, and deep-search benchmarks, including AIME, MATH, GSM8K, HotpotQA, GAIA, WebWalkerQA, HLE, and xbench-DeepSearch. The implementation builds on [verl](https://github.com/volcengine/verl).
+<p align="center">
+  <img src="docs/overview.png" width="100%" alt="CRPO pipeline: the policy samples a group of trajectories, a verifier supplies feedback to the self-teacher, and the entropy gap partitions generated tokens for contrastive learning. Only CRPO* adds GRPO.">
+</p>
 
-<div align="center">
-  <img src="docs/overview.png" alt="CRPO pipeline: grouped student rollouts, privileged self-teacher feedback, entropy-gap partitioning, and contrastive optimization with optional GRPO." width="100%">
-</div>
+## Results
+
+Scores reported in the [paper](https://arxiv.org/pdf/2607.28026), not measurements from the example launchers. Higher is better. The reasoning score averages ten math and knowledge-intensive QA benchmarks; GAIA is a separate deep-search benchmark.
+
+| Backbone | Benchmark | GRPO | CRPO | CRPO\* |
+| :--- | :--- | ---: | ---: | ---: |
+| Qwen2.5-3B-Instruct | Reasoning average | 50.4 | 53.8 | **54.9** |
+| Llama3.1-8B-Instruct | Reasoning average | 51.1 | 56.9 | **58.5** |
+| Qwen2.5-7B-Instruct | Reasoning average | 56.5 | 59.6 | **60.7** |
+| Qwen3-8B | GAIA | 32.0 | 44.7 | **47.6** |
+| Qwen3-14B | GAIA | 36.9 | 48.5 | **50.5** |
 
 ## Method
 
-For a prompt $`x`$, sample $`G`$ rollouts. At a model-generated position $`(i,t)`$, the student sees $`S_{i,t}=(x,y_{i,\lt t})`$ and the teacher sees $`T_{i,t}=(x,f_i,y_{i,\lt t})`$, where $`f_i`$ contains privileged feedback. Tool outputs remain part of the context but are excluded from the optimization mask.
+1. **Sample a group.** For each prompt $`x`$, generate $`G`$ rollouts. The student sees $`S_{i,t}=(x,y_{i,\lt t})`$. The self-teacher sees $`T_{i,t}=(x,f_i,y_{i,\lt t})`$, where $`f_i`$ contains a successful peer solution or environment feedback. Tool outputs remain in the context but receive no loss.
+2. **Rank generated positions.** For each eligible position, compute the signed entropy gap $`\Delta_{i,t}=\widehat{H}_K(s)-\widehat{H}_K(q)`$ between the student distribution $`s`$ and the detached teacher distribution $`q`$. Across the same prompt's rollouts, positions at or below the 30th percentile form the positive set $`\mathcal{P}_x`$. The remaining eligible positions are negatives.
+3. **Contrast the two sets.** Let $`\mathcal{M}_x`$ contain all eligible positions and $`\mathrm{sim}_{i,t}=-\widehat{\mathrm{KL}}_K(s\Vert q)`$. Average the following loss over prompt groups with feedback:
 
-### Student top-K distributions and detached teacher
+```math
+\mathcal{L}_{\mathrm{CRPO}}(x)
+=-\log\frac{\sum_{(i,t)\in\mathcal{P}_x}\exp(\mathrm{sim}_{i,t}/\tau)}
+{\sum_{(i,t)\in\mathcal{M}_x}\exp(\mathrm{sim}_{i,t}/\tau)}.
+```
 
-Write $`s=\pi_\theta(\cdot\mid S_{i,t})`$ and $`q=\mathrm{sg}(\pi_{\theta'}(\cdot\mid T_{i,t}))`$, where $`\mathrm{sg}`$ stops the teacher gradient. Select $`\mathcal{V}_K=\mathrm{TopK}(s)`$ **from the student**, then evaluate both distributions on this same support. Preserve the original probabilities and aggregate all omitted vocabulary mass into one tail symbol:
+Minimizing the loss brings the student closer to the teacher at positive positions and pushes it away at negative positions. Selection is detached. The numerator sums the positive terms without dividing by the number of positives.
+
+**CRPO** uses this loss alone. **CRPO\*** adds clipped GRPO with no frozen-reference KL penalty:
+
+```math
+\mathcal{L}_{\mathrm{CRPO}^{*}}
+= \mathcal{L}_{\mathrm{GRPO},\,\beta=0}+\lambda\mathcal{L}_{\mathrm{CRPO}}.
+```
+
+<details>
+<summary><strong>How the shared top-K support, tail probabilities and EMA teacher work</strong></summary>
+
+At each position, $`s=\pi_\theta(\cdot\mid S_{i,t})`$ and $`q=\mathrm{sg}(\pi_{\theta'}(\cdot\mid T_{i,t}))`$, where $`\mathrm{sg}`$ stops the teacher gradient. Choose $`\mathcal{V}_K=\mathrm{TopK}(s)`$ **from the student**. Evaluate both distributions at the same indices and combine the remaining vocabulary into one tail symbol:
 
 ```math
 \begin{aligned}
@@ -29,7 +72,7 @@ q_{\mathrm{tail}} &= 1-\sum_{v\in\mathcal{V}_K}q_v.
 \end{aligned}
 ```
 
-The reverse KL and entropy approximations include that tail:
+The resulting $`K+1`$ probabilities preserve the original mass. Both reverse KL and predictive entropy include the tail:
 
 ```math
 \begin{aligned}
@@ -48,166 +91,114 @@ The reverse KL and entropy approximations include that tail:
 \end{aligned}
 ```
 
-This is a coarsened $`K+1`$-symbol distribution, rather than a renormalization of the top-K probabilities alone. The paper uses $`K=100`$.
-
-### Entropy-gap selection and group contrast
-
-Let $`\mathcal{M}_x`$ contain all eligible model-generated positions across the rollouts **for the same prompt**. Rank the signed gap $`\Delta_{i,t}=\widehat{H}_K(s)-\widehat{H}_K(q)`$ within $`\mathcal{M}_x`$. The bottom $`p`$ fraction forms $`\mathcal{P}_x`$; the remaining positions form $`\mathcal{N}_x`$. Selection is detached from the gradient. A small gap is the paper's proxy for reflective exploration; a large gap indicates possible exposure bias.
-
-With $`\mathrm{sim}_{i,t}=-\widehat{\mathrm{KL}}_K(s\Vert q)`$, the per-prompt objective is
+The teacher starts from the student checkpoint. After a successful optimizer step, the default implementation updates the teacher parameters by exponential moving average (EMA):
 
 ```math
-\mathcal{L}_{\mathrm{CRPO}}(x)
-=-\log\frac{\sum_{(i,t)\in\mathcal{P}_x}\exp(\mathrm{sim}_{i,t}/\tau)}
-{\sum_{(i,t)\in\mathcal{M}_x}\exp(\mathrm{sim}_{i,t}/\tau)}.
+\theta'\leftarrow(1-\alpha)\theta'+\alpha\theta.
 ```
 
-Training averages the group objectives. Minimization pulls positive positions toward the teacher and pushes negative positions away. The numerator is a sum, with no additional division by the number of positive positions. The paper uses $`p=0.3`$ and $`\tau=1.0`$.
+EMA is a parameter-space approximation, not the exact distribution-space trust-region solution $`q^*\propto\pi_{\theta_{\mathrm{ref}}}^{1-\alpha}\pi_\theta^{\alpha}`$ derived in the appendix.
 
-### CRPO, CRPO*, and the EMA teacher
+</details>
 
-**CRPO** uses the contrastive objective alone. **CRPO\*** adds the clipped, outcome-level GRPO objective, with its frozen-reference KL coefficient set to zero:
-
-```math
-\begin{aligned}
-\mathcal{L}_{\mathrm{CRPO}^{*}}
-&= \mathcal{L}_{\mathrm{GRPO},\,\beta=0}+\lambda\mathcal{L}_{\mathrm{CRPO}}, \\
-\lambda &= 5.
-\end{aligned}
-```
-
-Standalone CRPO omits the outcome-level policy-gradient term. The provided training pipeline still uses reference answers and verifier feedback to construct privileged teacher contexts. Demonstrations require explicit verified-success metadata; a positive reward or partial answer F1 alone does not establish a successful solution.
-
-The implementation maintains a teacher initialized from the student and updates its parameters by
-
-```math
-\theta'\leftarrow(1-\alpha)\theta'+\alpha\theta,
-\qquad \alpha=0.1.
-```
-
-EMA is a **parameter-space surrogate** for stabilizing the teacher. It is not the exact distribution-space trust-region solution derived in the appendix, $`q^*\propto\pi_{\theta_{\mathrm{ref}}}^{1-\alpha}\pi_\theta^{\alpha}`$. Teacher predictions are detached during student optimization.
-
-## Repository structure
-
-```text
-CRPO/
-├── scripts/
-│   ├── config/crpo_trainer.yaml       # Reasoning configuration
-│   ├── config/crpo_trainer_dr.yaml    # Deep-search configuration
-│   ├── CRPO_7B_Reasoning_1node.sh
-│   ├── CRPO_8B_Deepsearch_1node.sh
-│   └── CRPO_14b_Deepsearch_1node.sh
-├── verl/
-│   ├── trainer/ppo/core_algos.py      # CRPO and GRPO objectives
-│   ├── workers/actor/dp_actor.py      # Student/teacher optimization
-│   ├── workers/agent/tools/          # Search and Python tools
-│   └── utils/reward_score/deep_research.py
-├── evaluation/
-│   ├── data/                         # Benchmark JSONL inputs
-│   ├── infer.py                      # English inference driver
-│   ├── infer_cn.py                   # Chinese inference driver
-│   ├── evaluate.py                   # Rule-based and judge metrics
-│   └── vllm_scripts/                 # Model-serving examples
-├── docs/overview.png                 # Overview from the paper
-├── convert_checkpoint_from_verl_to_hf.py
-└── requirements.txt
-```
+**Code:** [Objectives](verl/trainer/ppo/core_algos.py) · [Two-pass actor update](verl/workers/actor/dp_actor.py) · [Teacher prompts and grouping](verl/trainer/ppo/ray_trainer.py) · [Rewards](verl/utils/reward_score/deep_research.py) · [Tools](verl/workers/agent/tools)
 
 ## Setup
 
-Use Linux with NVIDIA GPUs, a CUDA-compatible PyTorch installation, and Conda. The supplied launchers target one node with 4 GPUs for 7B reasoning or 8 GPUs for deep search; the paper's experiments use 16 NVIDIA H800 GPUs. Memory requirements depend on model size, sequence lengths, and rollout budget.
+The [training launchers](scripts) start at the RL stage. **Bring your own SFT checkpoint and training Parquet files.** The repository includes [evaluation inputs](evaluation/data), but not the trained CRPO weights or exact training mixtures. To evaluate an existing model, skip to [Evaluation](#evaluation).
 
-From the repository root:
+> [!WARNING]
+> The Python tool executes model-generated code as the current user. A Conda environment is **not** a sandbox. Run training and evaluation in an isolated environment with restricted filesystem access, network access and credentials.
+
+### Install the training environment
+
+Use Linux, NVIDIA GPUs, Conda and a CUDA toolkit compatible with the installed PyTorch build. From the repository root:
 
 ```bash
 conda create -n crpo python=3.10 -y
 conda activate crpo
 python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-python -m pip install vllm==0.8.4 transformers==4.51.3 langid requests
+python -m pip install 'setuptools<81' numpy==2.2.6 vllm==0.8.4 transformers==4.51.3 langid requests
 python -m pip install flash-attn==2.7.4.post1 --no-build-isolation
 python -m pip install -r requirements.txt
 python -m pip install -e . --no-deps
 ```
 
-Install a CUDA toolkit/compiler compatible with PyTorch when building FlashAttention. The root requirements file does not install vLLM, so it is installed explicitly above. The repository also provides separate evaluation dependency snapshots below.
+Keep NumPy below 2.4 for this version of verl: its `DataProto` helpers still use the removed `np.reshape(newshape=...)` keyword.
 
-For bundled verl CPU checks, the verification environment uses Python 3.11, PyTorch 2.6.0, NumPy 2.2.6, Transformers 4.51.3, and `setuptools<81`. Install `numpy==2.2.6` in that environment (`python -m pip install numpy==2.2.6`): NumPy 2.4.6 removed the `np.reshape(newshape=...)` argument used by the existing `verl.protocol.fold_batch_dim` implementation. This dependency note concerns CPU checks; CUDA training has not been validated.
+### Prepare data and tools
 
-### Models and data
-
-Provide a local Hugging Face model directory, including tokenizer files. The paper uses Qwen2.5-3B/7B-Instruct and Llama3.1-8B-Instruct for reasoning, and Qwen3-8B/14B for deep search. **Trained CRPO checkpoints and the training Parquet files are not bundled in this repository.** Paths in launchers are examples to replace with your own files.
-
-The paper follows a cold-start SFT → RL pipeline. SFT uses Tool-Star's 54K examples plus 0.8K STILL examples with LLaMA-Factory; this repository's CRPO launchers start at the RL stage. Use a suitable SFT checkpoint to reproduce that pipeline. The RL data comprises 10K Tool-Star examples for reasoning and 1K mixed hard examples from SimpleDeepSearcher and WebSailor for deep search; the repository does not provide a script that reconstructs these exact mixtures.
-
-Training and validation files must follow the [verl Parquet dataset format](verl/utils/dataset/README.md), with a chat-message `prompt`, a `data_source`, and `reward_model.ground_truth` containing the reference answer or answers. Configure `TRAIN_FILES` and `VALID_FILES` in the chosen launcher. The reward function in [deep_research.py](verl/utils/reward_score/deep_research.py) uses answer F1, format checks, and a multi-tool bonus; the prompts and responses must follow its tool tags and `\boxed{...}` answer format.
-
-Evaluation inputs are included under [evaluation/data](evaluation/data). Preserve the benchmark splits and their upstream terms when preparing additional data. Each dataset is read from `<data_path>/<dataset_name>/test.jsonl`.
-
-### Search and Python services
-
-The included `BingSearchTool` sends Bing search requests through the [Bright Data SERP API](https://brightdata.com/products/serp-api). Supply an API key and a configured SERP zone; the legacy `bing_*` evaluation arguments refer to these Bright Data credentials.
-
-```bash
-export BRIGHTDATA_API_KEY="your-api-key"
-export BRIGHTDATA_ZONE="your-serp-zone"
-```
-
-In the chosen YAML file, configure `actor_rollout_ref.rollout.tools.tool_instances`. The Python tool needs the Conda installation directory and environment name; it executes `<conda_path>/envs/<conda_env>/bin/python`. Search requires network access and a writable cache location. Use `location: us` for the paper's US search setting; the search implementation also selects English or Chinese query parameters based on detected query language.
-
-Deep-search **evaluation** additionally needs an OpenAI-compatible browser/summarization model endpoint and network access to retrieved pages. The paper uses a browser agent of the same size as the reasoning model. [Jina Reader](https://jina.ai/reader/) extraction is optional and disabled by default in [search_tool_sds.py](evaluation/src/tools/search_tool_sds.py); it is not required for the commands below. The supplied training launchers configure snippet search and Python tools.
+- **Data:** follow the [verl Parquet schema](verl/utils/dataset/README.md). Each row needs `prompt` (chat messages), `data_source` and `reward_model.ground_truth` (an answer or list of aliases). Use instructions compatible with the CRPO scoring format below, rather than the dataset guide's `####` example.
+- **Responses:** use paired `<think>...</think>` blocks. The environment follows each `<search>` or `<python>` call with a `<result>` block. Finish with `<answer>\boxed{...}</answer>`. The training verifier scores normalized token F1, with a 0.1 bonus for using both tools on an answer with nonzero F1. Partial credit does not qualify a rollout as a successful teacher example.
+- **Python:** set `conda_path` and `conda_env` in the selected YAML under `actor_rollout_ref.rollout.tools.tool_instances.python.params`. The executable is `<conda_path>/envs/<conda_env>/bin/python`.
+- **Search:** all three launchers use Bing through the [Bright Data SERP API](https://brightdata.com/products/serp-api). Export `BRIGHTDATA_API_KEY` and `BRIGHTDATA_ZONE` in the job environment. Set `SEARCH_CACHE_PATH` to a writable JSON file location if the default `search_cache/search_cache.json` is unsuitable.
 
 ## Training
 
-Edit the selected launcher before running: set `CONFIG_PATH`, `ACTOR_MODEL_PATH`, `TRAIN_FILES`, `VALID_FILES`, `SAVE_PATH`, GPU visibility, and logging settings. Set the Python tool environment in its YAML. For offline Weights & Biases logging, use `WANDB_MODE=offline` and leave any launcher `WANDB_API_KEY` empty; otherwise configure your account.
+Choose one single-node preset. Edit `ACTOR_MODEL_PATH`, `TRAIN_FILES`, `VALID_FILES` and `SAVE_PATH` in the launcher, then configure its Python tool as described above. Use `WANDB_MODE=offline` for local logging or configure your Weights & Biases account.
+
+| Launcher | GPUs | Batch / mini-batch | Rollouts / initial | Response limit | Epochs |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| [7B reasoning](scripts/CRPO_7B_Reasoning_1node.sh) | 4 | 128 / 16 | 16 / 8 | 4,096 | 2 |
+| [8B deep search](scripts/CRPO_8B_Deepsearch_1node.sh) | 8 | 128 / 16 | 16 / 8 | 10,000 | 5 |
+| [14B deep search](scripts/CRPO_14b_Deepsearch_1node.sh) | 8 | 64 / 8 | 12 / 6 | 6,192 | 5 |
 
 ```bash
-conda activate crpo
+# Standalone CRPO (default)
 bash scripts/CRPO_7B_Reasoning_1node.sh
-# Or choose a deep-search launcher:
-bash scripts/CRPO_8B_Deepsearch_1node.sh
-bash scripts/CRPO_14b_Deepsearch_1node.sh
+
+# Alternatively, train CRPO* with the outcome-level objective
+COMBINE_GRPO=True bash scripts/CRPO_8B_Deepsearch_1node.sh
 ```
 
-Run one launcher for the intended experiment. These are configurable single-node examples. In the supplied deep-search scripts, 8B uses a response limit of 10,000 tokens, while 14B uses 6,192 tokens, a batch size of 64, a mini-batch size of 8, and 12 rollouts with 6 initial samples. The paper specifies 8,192 response tokens, batch size 128, mini-batch size 16, and 16 rollouts with 8 initial samples for deep search, with 16 H800 GPUs. Adjust the launcher and distributed environment to match the experiment you intend to reproduce.
+These scripts are examples, not exact hardware reproductions. The paper uses **16 H800 GPUs**, batch/mini-batch sizes of **128/16**, **16/8** rollouts and **8,192** response tokens for deep search. Training here uses snippets and Python; the browser-assisted document summarizer is part of the evaluation harness.
 
-The algorithm settings are under `actor_rollout_ref.actor` in [crpo_trainer.yaml](scripts/config/crpo_trainer.yaml) and [crpo_trainer_dr.yaml](scripts/config/crpo_trainer_dr.yaml):
+<details>
+<summary><strong>Paper training data, objective settings and dynamic batching</strong></summary>
 
-| Configuration | Paper setting | Meaning |
-| --- | --- | --- |
-| `policy_loss.loss_mode` | `crpo` | Select the CRPO objective |
-| `crpo.entropy_deviation_threshold` | `0.3` | Bottom fraction of entropy gaps selected as positives; not an absolute gap threshold |
-| `crpo.temperature` | `1.0` | Contrastive temperature $`\tau`$ |
-| `crpo.distillation_topk` | `100` | Student-selected vocabulary support |
-| `crpo.distillation_add_tail` | `true` | Include the remaining mass in both KL and entropy |
-| `crpo.teacher_regularization` | `ema` | Maintain an EMA teacher |
-| `crpo.teacher_update_rate` | `0.1` | Student weight in the EMA update |
-| `crpo.combine_grpo` | `false` / `true` | CRPO / CRPO\* |
-| `crpo.crpo_weight` | `5.0` | Contrastive weight $`\lambda`$ in CRPO\* |
-| `crpo.grpo_weight` | `1.0` | Outcome-level objective weight in CRPO\* |
+The paper starts with 54K Tool-Star and 0.8K STILL examples for SFT in LLaMA-Factory. The RL stage uses 10K Tool-Star examples for reasoning and 1K mixed hard examples from SimpleDeepSearcher and WebSailor for deep search. Reasoning backbones are Qwen2.5-3B/7B-Instruct and Llama3.1-8B-Instruct; deep-search backbones are Qwen3-8B/14B.
 
-The launchers select standalone CRPO by default. Set `COMBINE_GRPO=True` in the chosen launcher for CRPO\*. It maps to the Hydra override `actor_rollout_ref.actor.crpo.combine_grpo=true`; retain `actor_rollout_ref.actor.use_kl_loss=False` and `algorithm.kl_ctrl.kl_coef=0.0` to disable frozen-reference KL. The `self_distillation` section controls successful-demonstration selection and environment-feedback prompts.
+Settings under `actor_rollout_ref.actor.crpo` in the [reasoning](scripts/config/crpo_trainer.yaml) and [deep-search](scripts/config/crpo_trainer_dr.yaml) configurations:
 
-### Export a checkpoint
+| Key | Default | Meaning |
+| :--- | ---: | :--- |
+| `entropy_deviation_threshold` | `0.3` | Fraction selected by entropy-gap rank; includes ties at the cutoff |
+| `temperature` | `1.0` | Contrastive temperature $`\tau`$ |
+| `distillation_topk` | `100` | Student-selected vocabulary size |
+| `distillation_add_tail` | `true` | Include the omitted mass in KL and entropy |
+| `teacher_regularization` | `ema` | Teacher update strategy |
+| `teacher_update_rate` | `0.1` | Weight $`\alpha`$ of the new student parameters |
+| `combine_grpo` | `false` | Set to `true` for CRPO\* |
+| `crpo_weight` | `5.0` | Contrastive weight $`\lambda`$ in CRPO\* only |
+| `grpo_weight` | `1.0` | Outcome-level weight in CRPO\* |
 
-To resume CRPO training faithfully, retain the complete training checkpoint, including `extra` state: it stores the sharded EMA teacher alongside the actor's training state. Older CRPO checkpoints without EMA teacher state cannot restore that teacher and are rejected for EMA resumption. You can instead export their actor and use it to initialize a new training run with a newly initialized teacher.
+Keep `actor.policy_loss.loss_mode=crpo`, `actor.use_kl_loss=False` and `algorithm.use_kl_in_reward=False`. CRPO\* also requires `algorithm.adv_estimator=grpo`. The launchers set these values via YAML and command-line overrides.
 
-Merge an FSDP actor checkpoint into a Hugging Face model directory before serving it. This exports the inference model, not the EMA state needed to resume training. Replace the paths with your checkpoint, its original model/tokenizer directory, and the desired export directory:
+Keep each prompt group on one data-parallel rank. Batch and mini-batch prompt counts must be divisible by the data-parallel size, and the batch must contain whole mini-batches. Dynamic batching budgets the longer of the student and teacher contexts for each sample. Allow room for a single full teacher prompt plus its response when setting `ppo_max_token_len_per_gpu`.
+
+</details>
+
+### Resume or export
+
+For faithful resumption, retain the full training checkpoint, including the `extra` files containing the EMA teacher. An older actor-only checkpoint can initialize a new run after export, but cannot restore the teacher's history.
+
+To serve the student, merge the actor shards from a trusted checkpoint. The actor directory contains the Hugging Face configuration and tokenizer. The export does not include the teacher or optimizer.
 
 ```bash
 python convert_checkpoint_from_verl_to_hf.py merge \
   --backend fsdp \
   --local_dir /path/to/checkpoint/global_step_100/actor \
-  --hf_model_path /path/to/original-model \
   --target_dir /path/to/exported-crpo
 ```
 
-[convert_checkpoint_from_verl_to_hf_qwen3.sh](convert_checkpoint_from_verl_to_hf_qwen3.sh) provides batch-conversion examples; customize its model paths and checkpoint step lists before use.
-
 ## Evaluation
 
-### Install the serving and evaluation environments
+The [evaluation harness](evaluation) reads `<data_path>/<dataset_name>/test.jsonl`. The paper reports pass@1 with temperature 0.6 and top-p 0.95. Use token F1 for knowledge-intensive QA and the Qwen2.5-72B-Instruct judge for the remaining tasks.
 
-Run these installation commands from the repository root. The driver and serving processes have separate dependency snapshots:
+<details>
+<summary><strong>1. Install the serving and evaluation environments</strong></summary>
+
+Run from the repository root. Use separate environments for the [vLLM servers](evaluation/vllm_scripts/requirement.txt) and [evaluation driver](evaluation/requirement.txt).
 
 ```bash
 conda create -n vllm_env python=3.10 -y
@@ -220,33 +211,36 @@ python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/
 python -m pip install flash-attn==2.7.4.post1 --no-build-isolation
 python -m pip install -r evaluation/requirement.txt \
   --extra-index-url https://download.pytorch.org/whl/cu124
+python -m nltk.downloader punkt_tab
 ```
 
-The dependency filenames are **`requirement.txt`** in both evaluation directories. The inference entrypoint downloads NLTK's `punkt` resource on startup, so make it available in the evaluation environment.
+</details>
 
-### Serve the models
+<details>
+<summary><strong>2. Serve the reasoning and browser models</strong></summary>
 
-Start each service in its own terminal with `vllm_env` active, adjusting GPU assignments and tensor parallelism to your hardware. The following examples use four GPUs for a reasoning model and a browser model:
+Run each service in its own terminal with `conda activate vllm_env`. Adjust GPU IDs, tensor parallelism and context limits for your hardware. The browser endpoint is only needed for document summarization.
 
 ```bash
-conda activate vllm_env
 CUDA_VISIBLE_DEVICES=0,1 vllm serve /path/to/exported-crpo \
   --served-model-name crpo --tensor-parallel-size 2 \
   --max-model-len 32768 --gpu-memory-utilization 0.75 --port 8002
 ```
 
 ```bash
-conda activate vllm_env
 CUDA_VISIBLE_DEVICES=2,3 vllm serve /path/to/browser-model \
   --served-model-name browser --tensor-parallel-size 2 \
   --max-model-len 32768 --gpu-memory-utilization 0.75 --port 8004
 ```
 
-The model name passed to the driver must match `--served-model-name`; its tokenizer path must correspond to that model. Additional multi-endpoint examples are in [evaluation/vllm_scripts](evaluation/vllm_scripts).
+The paper uses a browser model of the same size as the reasoning backbone. The bundled [server scripts](evaluation/vllm_scripts) contain additional multi-endpoint examples.
 
-### Generate answers
+</details>
 
-From the repository root, activate the evaluation environment and enter `evaluation/`. Replace the model, Conda, and output paths below. The search credentials exported earlier must be available in this shell.
+<details>
+<summary><strong>3. Generate answers</strong></summary>
+
+Export the same Bright Data variables as for training. Use the actual Conda root and local tokenizer directories. Model names must match the names served above.
 
 ```bash
 conda activate evaluation
@@ -261,30 +255,32 @@ python infer.py \
   --temperature 0.6 --top_p 0.95 --max_tokens 4096 \
   --max_python_times 5 --max_search_times 10 --sample_timeout 1500 \
   --conda_path /path/to/miniconda3 --conda_env evaluation \
-  --bing_api_key "$BRIGHTDATA_API_KEY" --bing_zone "$BRIGHTDATA_ZONE" \
   --summ_model_urls http://localhost:8004/v1 \
   --summ_model_name browser --summ_model_path /path/to/browser-model
 ```
 
-`--counts` caps examples per dataset; the driver processes the smaller of this cap and the dataset size. `--turns 1` generates one attempt per question for pass@1; `--turns 1 2 3 4 5` writes five separate attempts. These are sampling runs, not tool-call limits. Outputs are saved as `<output_path>/<dataset>/<dataset>_output_<turn>.json`.
+- `--counts` caps examples per dataset. `--turns 1` generates one attempt; `--turns 1 2 3 4 5` writes five attempts, not five tool calls.
+- For Chinese xbench use [infer_cn.py](evaluation/infer_cn.py), `--dataset_name xbench` and `--prompt_type code_search_cn`. For snippet-only reasoning use `--infer_mode completion` and the intended dataset names.
+- Outputs go to `<output_path>/<dataset>/<dataset>_output_<turn>.json`. Customize the [English](evaluation/infer_local_sds.sh) or [Chinese](evaluation/infer_local_sds_cn.sh) wrappers before using them.
 
-For Chinese xbench evaluation, use `infer_cn.py`, `--dataset_name xbench`, and `--prompt_type code_search_cn`. For snippet-only reasoning, use `--infer_mode completion` and select the relevant reasoning dataset names. The editable wrappers [infer_local_sds.sh](evaluation/infer_local_sds.sh) and [infer_local_sds_cn.sh](evaluation/infer_local_sds_cn.sh) expose the same configuration; their default sample cap and multiple sampling runs differ from the single-attempt example above.
+Retrieval settings affect comparability. The paper specifies US-English search and up to 6,000 tokens per retrieved page. The evaluation harness uses query-language detection and character-based page windows. Check the search locale and browser context limit before comparing results.
 
-### Score answers
+</details>
 
-The paper reports token-level F1 for knowledge-intensive QA and Qwen2.5-72B-Instruct judge accuracy for the remaining tasks. For F1, run the evaluator without `--use_llm`:
+<details>
+<summary><strong>4. Score answers</strong></summary>
+
+From `evaluation/`, use `f1` for QA. For example, after generating HotpotQA answers:
 
 ```bash
-# From evaluation/, after generating HotpotQA answers:
 python evaluate.py \
   --output_path /path/to/results/hotpotqa/hotpotqa_output_1.json \
   --task qa
 ```
 
-For judge scoring, serve your Qwen2.5-72B-Instruct checkpoint on available GPUs. The supplied [deploy_qwen2.5_72B_instruct.sh](evaluation/deploy_qwen2.5_72B_instruct.sh) uses four GPUs, port 8001, and `--quantization gptq`; it requires a compatible GPTQ checkpoint. Remove that option and adjust GPU resources if serving unquantized weights. Then run:
+For judge scoring, serve Qwen2.5-72B-Instruct and set the endpoint and served name below. The [example judge launcher](evaluation/deploy_qwen2.5_72B_instruct.sh) assumes a GPTQ checkpoint. The `llm_equal` metric credits a match from the equivalence check or the judge.
 
 ```bash
-# From evaluation/:
 python evaluate.py \
   --output_path /path/to/results/gaia/gaia_output_1.json \
   --task qa --use_llm \
@@ -292,11 +288,11 @@ python evaluate.py \
   --model_name Qwen2.5-72B-Instruct
 ```
 
-Use `--task math` for mathematical datasets. Each evaluation writes `*_metrics.json` and `*_metrics_overall.json` beside the generation file. [evaluate_passk.sh](evaluation/evaluate_passk.sh) loops over generation files after you set `OUTPUT_DIR`; run it from `evaluation/` and configure the judge in [evaluate.sh](evaluation/evaluate.sh). This wrapper scores attempts individually and does not aggregate pass@k across attempts. Its default enables the judge for every dataset, so use the direct F1 command above when reproducing the paper's knowledge-QA metric.
+Use `--task math` for mathematical datasets. The evaluator writes `*_metrics.json` and `*_metrics_overall.json` beside each generation file. After configuring [evaluate.sh](evaluation/evaluate.sh), run `OUTPUT_DIR=/path/to/results bash evaluate_passk.sh` to score individual attempt files. This wrapper does **not** compute an aggregate pass@k.
+
+</details>
 
 ## Citation
-
-The arXiv preprint is dated **2026**; the conference acceptance is **AAAI 2027**.
 
 ```bibtex
 @article{wu2026crpo,
@@ -312,8 +308,8 @@ The arXiv preprint is dated **2026**; the conference acceptance is **AAAI 2027**
 
 ## Acknowledgements
 
-We thank the contributors to [verl](https://github.com/volcengine/verl), [vLLM](https://github.com/vllm-project/vllm), and [SGLang](https://github.com/sgl-project/sglang). The paper's training pipeline follows [ARPO](https://arxiv.org/abs/2507.19849), and the self-distillation formulation builds on OPSD and [SDPO](https://arxiv.org/abs/2601.20802). We also acknowledge Tool-Star, STILL/CORT, SimpleDeepSearcher, WebSailor, WebThinker, LLaMA-Factory, and the benchmark authors for the data, tools, and evaluation protocols used in this work.
+CRPO builds on [verl](https://github.com/volcengine/verl), [vLLM](https://github.com/vllm-project/vllm) and [SGLang](https://github.com/sgl-project/sglang). The training pipeline follows [ARPO](https://arxiv.org/abs/2507.19849), and the self-distillation formulation builds on OPSD and [SDPO](https://arxiv.org/abs/2601.20802). We thank the contributors to Tool-Star, STILL/CORT, SimpleDeepSearcher, WebSailor, WebThinker, LLaMA-Factory and the evaluation benchmarks.
 
 ## License
 
-The code is distributed under the [Apache License 2.0](LICENSE). Existing upstream copyright and license notices are retained. Models, datasets, and external services remain subject to their respective licenses and terms.
+Code: [Apache 2.0](LICENSE). Models, datasets and external services remain subject to their respective licenses and terms.

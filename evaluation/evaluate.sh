@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 
 # Change to the directory where the script is located
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
@@ -6,7 +7,7 @@ cd "$SCRIPT_DIR"
 echo "Switched to directory: $SCRIPT_DIR"
 
 # Set Python environment
-export PYTHONPATH=$(pwd):$PYTHONPATH
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
 # Evaluation configuration parameters
 USE_LLM=true                               # Whether to use LLM for equivalence evaluation
@@ -16,27 +17,28 @@ CONCURRENT_LIMIT=50                        # Limit of concurrent evaluations
 TIMEOUT=3600                              # Total evaluation timeout (seconds)
 
 # Build command line arguments
-CMD="python evaluate.py"
-CMD+=" --output_path $OUTPUT_PATH"
-CMD+=" --task $TASK"
-CMD+=" --concurrent_limit $CONCURRENT_LIMIT"
-CMD+=" --timeout $TIMEOUT"
+CMD=(python evaluate.py
+    --output_path "$OUTPUT_PATH"
+    --task "$TASK"
+    --concurrent_limit "$CONCURRENT_LIMIT"
+    --timeout "$TIMEOUT"
+)
 
 # If LLM evaluation is enabled, add related parameters
 if [ "$USE_LLM" = true ]; then
-    CMD+=" --use_llm"
+    CMD+=(--use_llm)
     
     # Add API_BASE_URL parameter if not empty
     if [ ! -z "$API_BASE_URL" ]; then
-        CMD+=" --api_base_url $API_BASE_URL"
+        CMD+=(--api_base_url "$API_BASE_URL")
     fi
     
     # Add MODEL_NAME parameter if not empty
     if [ ! -z "$MODEL_NAME" ]; then
-        CMD+=" --model_name $MODEL_NAME"
+        CMD+=(--model_name "$MODEL_NAME")
     fi
 fi
 
 # Execute command
-echo "Executing evaluation command: $CMD"
-eval $CMD | tee logs/evaluate.log 2>&1
+mkdir -p logs
+"${CMD[@]}" 2>&1 | tee logs/evaluate.log

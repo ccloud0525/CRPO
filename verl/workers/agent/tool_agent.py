@@ -104,7 +104,6 @@ class ToolAgent(BaseAgent):
         # Static parameters
         self.tool_call_limit = tools_config.get("call_limit", 5)
         self.max_tool_workers = tools_config.get("max_workers", 64)
-        self.tool_timeout = tools_config.get("timeout", 120)
         self.max_len = self.config.response_length
         self.eos_token_id = self.tokenizer.eos_token_id
         self.pad_token_id = self.tokenizer.pad_token_id
@@ -225,8 +224,7 @@ class ToolAgent(BaseAgent):
             if is_tool_call:
                 if self.call_counters[out_idx] < self.tool_call_limit:
                     tag = output.stop_reason.strip("</>")
-                    full_text = self.tokenizer.decode(self.curr_inputs[out_idx])
-                    content = self.tool_executor.extract_content(full_text, tag)
+                    content = self.tool_executor.extract_content(self.tokenizer, generated_tokens, tag)
                     if content:
                         tool_requests[tag].append({"index": out_idx, "content": content})
                         next_active_indices.append(out_idx)
@@ -261,7 +259,7 @@ class ToolAgent(BaseAgent):
                         info = futures[future]
                         idx, tag = info["index"], info["tag"]
                         try:
-                            result = future.result(timeout=self.tool_timeout)
+                            result = future.result()
                             self.metrics_tracker.update_on_tool_result(tag, result)
                             result_text = result["result"]
                         except Exception as e:

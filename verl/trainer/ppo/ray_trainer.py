@@ -60,7 +60,7 @@ from verl.utils.metric import (
 from verl.utils.model import compute_position_id_with_mask
 from verl.utils.seqlen_balancing import get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.utils.torch_functional import masked_mean
-from verl.utils.tracking import ValidationGenerationsLogger
+from verl.utils.tracking import Tracking, ValidationGenerationsLogger, config_for_logging
 
 WorkerType = Type[Worker]
 
@@ -445,9 +445,17 @@ class RayPPOTrainer:
                 raise ValueError("CRPO replaces frozen-reference KL; set actor.use_kl_loss=False.")
             if config.algorithm.use_kl_in_reward:
                 raise ValueError("CRPO requires algorithm.use_kl_in_reward=False to preserve outcome rewards and teacher selection.")
-            if actor.get("crpo", {}).get("combine_grpo", False):
-                if config.algorithm.adv_estimator != AdvantageEstimator.GRPO:
-                    raise ValueError("CRPO* (combine_grpo=True) requires algorithm.adv_estimator=grpo.")
+            crpo = actor.get("crpo")
+            if crpo is None:
+                raise ValueError("CRPO requires actor.crpo to configure the teacher and loss.")
+            if crpo.get("teacher_regularization", "ema") not in {"ema", "trust-region"}:
+                raise ValueError("crpo.teacher_regularization must be ema or trust-region.")
+            if not 0 <= crpo.get("teacher_update_rate", 0.1) <= 1:
+                raise ValueError("crpo.teacher_update_rate must be in [0, 1].")
+            if config.actor_rollout_ref.model.get("use_fused_kernels", False):
+                raise ValueError("CRPO needs vocabulary logits; set model.use_fused_kernels=False.")
+            if crpo.get("combine_grpo", False) and config.algorithm.adv_estimator != AdvantageEstimator.GRPO:
+                raise ValueError("CRPO* (combine_grpo=True) requires algorithm.adv_estimator=grpo.")
             sp_size = actor.get("ulysses_sequence_parallel_size", 1)
             if sp_size < 1 or n_gpus % sp_size:
                 raise ValueError("CRPO sequence-parallel size must divide the worker world size.")
@@ -1167,7 +1175,7 @@ class RayPPOTrainer:
                 return_tensors="pt",
                 return_dict=True,
                 add_generation_prompt=True,
-                max_length=max_reprompt_len,
+                max_length=max_reprompt_len if truncation != "error" else None,
                 padding=True,
                 truncation=truncation != "error",
                 **template_kwargs,
@@ -1263,15 +1271,11 @@ class RayPPOTrainer:
         to construct the PPO dataflow.
         The light-weight advantage computation is done on the driver process.
         """
-        from omegaconf import OmegaConf
-
-        from verl.utils.tracking import Tracking
-
         logger = Tracking(
             project_name=self.config.trainer.project_name,
             experiment_name=self.config.trainer.experiment_name,
             default_backend=self.config.trainer.logger,
-            config=OmegaConf.to_container(self.config, resolve=True),
+            config=config_for_logging(self.config),
         )
 
         self.global_steps = 0
@@ -1486,7 +1490,6 @@ class RayPPOTrainer:
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
                     if rollout_data_dir:
                         with _timer("dump_rollout_generations", timing_raw):
-                            print(batch.batch.keys())
                             inputs = self.tokenizer.batch_decode(batch.batch["prompts"], skip_special_tokens=True)
                             outputs = self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True)
                             scores = batch.batch["token_level_scores"].sum(-1).cpu().tolist()

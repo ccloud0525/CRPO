@@ -1,4 +1,5 @@
 #!/bin/bash
+set -eo pipefail
 
 declare -A task_map=(
     ["aime24"]="math"
@@ -17,12 +18,13 @@ declare -A task_map=(
     ["xbench"]="qa"
 )
 
-OUTPUT_DIR="your_result_directory"
+: "${OUTPUT_DIR:?Set OUTPUT_DIR to your generation directory}"
 
 
-find "$OUTPUT_DIR" -type f -name '*_output_*.json' | while read -r file_path; do
-    filename=$(basename "$file_path")
-    dataset_name="${filename%%_output_*}"
+find "$OUTPUT_DIR" -type f -name '*_output_*.json' -print0 | while IFS= read -r -d '' file_path; do
+    filename="${file_path##*/}"
+    [[ "$filename" =~ ^(.+)_output_[0-9]+\.json$ ]] || continue
+    dataset_name="${BASH_REMATCH[1]}"
     task="${task_map[$dataset_name]}"
 
     if [ -z "$task" ]; then

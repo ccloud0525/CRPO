@@ -93,6 +93,9 @@ class BingSearchToolSDScn(BingSearchTool):
             top_p=0.95,
             n=1,
         )
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            summ_model_path, trust_remote_code=True
+        )
 
     def _pack_query(self, query):
         if langid.classify(query)[0] == 'zh':

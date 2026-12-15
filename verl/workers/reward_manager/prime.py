@@ -149,7 +149,8 @@ class PrimeRewardManager:
 
         # If there is rm score, we directly return rm score. Otherwise, we compute via rm_score_fn
         if "rm_scores" in data.batch.keys():
-            return data.batch["rm_scores"]
+            scores = data.batch["rm_scores"]
+            return {"reward_tensor": scores} if return_dict else scores
 
         reward_tensor = torch.zeros_like(data.batch["responses"], dtype=torch.float32)
 

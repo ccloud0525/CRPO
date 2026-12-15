@@ -1,11 +1,10 @@
-import sys
-import os
-sys.path.append(os.getcwd())
-
 import asyncio
-from typing import List, Dict, Any, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from openai import AsyncOpenAI
+
+if TYPE_CHECKING:
+    from vllm import SamplingParams
 
 
 class VLLMClientPool:
@@ -24,7 +23,6 @@ class VLLMClientPool:
         if len(api_keys) != len(endpoints):
             raise ValueError("len(api_keys) != len(endpoints)")
         for endpoint, api_key in zip(endpoints, api_keys):
-            print(endpoint)
             self.clients.append(
                 AsyncOpenAI(
                     base_url=endpoint,
@@ -76,14 +74,13 @@ class VLLMClientPool:
                 )
                 return response
             except Exception as e:
-                print(f"LLM request fails: {e}")
-                if attempt == 2: 
-                    return await self._retry_with_other_client(prompt, params, session_id)
+                print(f"LLM request failed: {type(e).__name__}")
+                if attempt == 2:
+                    return await self._retry_with_other_client(prompt, params, self.clients.index(client), session_id)
         return None
     
-    async def _retry_with_other_client(self, prompt: str, params: Dict[str, Any], session_id: Optional[str] = None) -> Any:
+    async def _retry_with_other_client(self, prompt: str, params: Dict[str, Any], original_client_idx: int, session_id: Optional[str] = None) -> Any:
         """Retry using other clients"""
-        original_client_idx = self.session_to_client.get(session_id, self.current_client_idx)
         tried_clients = set([original_client_idx])
         while len(tried_clients) < len(self.clients):
             async with self.lock:
@@ -109,6 +106,6 @@ class VLLMClientPool:
                 )
                 return response
             except Exception as e:
-                print(f"Client Retry failed: {str(e)}")
+                print(f"Client retry failed: {type(e).__name__}")
         print("All vllm clients fails, return None")
         return None 

@@ -21,6 +21,27 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Union
 
+from omegaconf import OmegaConf
+
+
+def config_for_logging(config):
+    """Resolve a separate copy for console and experiment trackers, without tool credentials."""
+    snapshot = OmegaConf.to_container(config, resolve=True)
+
+    def redact(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in {"api_key", "access_token", "password", "secret_key"}:
+                    value[key] = "[redacted]"
+                else:
+                    redact(item)
+        elif isinstance(value, list):
+            for item in value:
+                redact(item)
+
+    redact(snapshot)
+    return snapshot
+
 
 class Tracking:
     """A unified tracking interface for logging experiment data to multiple backends.

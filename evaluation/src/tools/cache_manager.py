@@ -85,23 +85,8 @@ class PreprocessCacheManager(BaseCacheManager):
     async def add_to_cache(self, query: str, obj: dict):
         if obj is None:
             return
-        processed_query = self.preprocess(query)
-        new_obj = {
-            "general": obj["general"],
-            "organic": obj["organic"],
-        }
-        json_obj = json.dumps(new_obj, ensure_ascii=False)
-        async with self.async_lock:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    INSERT OR REPLACE INTO cache (key, obj, timestamp, valid)
-                    VALUES (?, ?, ?, ?, ?)
-                """,
-                    (processed_query, json_obj, time.time(), 1),
-                )
-                conn.commit()
+        cached = {key: obj[key] for key in ("general", "organic") if key in obj}
+        await super().add_to_cache(self.preprocess(query), json.dumps(cached, ensure_ascii=False))
 
     def hit_cache(self, query: str) -> Optional[dict]:
         processed_query = self.preprocess(query)

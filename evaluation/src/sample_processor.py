@@ -152,7 +152,7 @@ class SampleProcessor:
                     output = await self.call_llm(stop=False)
                 break
 
-        self.sample_stat["prediction"] = extract_answer(self.sample_stat["output"])
+        self.sample_stat["prediction"] = extract_answer(output)
         self.total_time = time.time() - self.sample_start_time
 
     def log_timing(self):
@@ -221,5 +221,5 @@ class SampleProcessorCompletion(SampleProcessor):
                         self.sample_stat["input"],
                     )
                 break
-        self.sample_stat["prediction"] = extract_answer(self.sample_stat["output"])
+        self.sample_stat["prediction"] = extract_answer(output)
         self.total_time = time.time() - self.sample_start_time

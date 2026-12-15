@@ -93,6 +93,8 @@ class LLMEvaluator:
                     )
 
                     reason_answer = chat_response.choices[0].message.content.strip()
+                    if not reason_answer:
+                        raise ValueError("LLM judge returned an empty response")
 
                     # Try to extract judgment from response
                     try:
@@ -112,12 +114,7 @@ class LLMEvaluator:
                     return is_correct, reason_answer
             except Exception as e:
                 if attempt == self.retry_limit - 1:
-                    print(f"Error in LLM evaluation: {e}")
-                    print(
-                        f"-------------------pred_answer: {pred_answer}----------------------")
-                    print(
-                        f"-------------------labeled_answer: {labeled_answer}----------------------")
-                    return is_equiv(pred_answer, labeled_answer), "Error"
+                    raise RuntimeError(f"LLM judge failed after {self.retry_limit} attempts") from e
                 await asyncio.sleep(1 * (attempt + 1))
 
-        return is_equiv(pred_answer, labeled_answer), "Error"
+        raise ValueError("retry_limit must be positive")

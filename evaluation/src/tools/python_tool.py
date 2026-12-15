@@ -1,5 +1,6 @@
 import asyncio
 import ast
+import os
 from typing import Tuple
 from asyncio import BoundedSemaphore
 
@@ -37,6 +38,8 @@ class PythonTool(BaseTool):
                 self.python_path,
                 "-c",
                 code,
+                # Do not forward service credentials to model-generated code.
+                env={key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "TMPDIR") if key in os.environ},
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )

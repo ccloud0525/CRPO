@@ -879,9 +879,12 @@ def compute_crpo_grpo_loss(
     clip_low = clip_ratio if clip_low is None else clip_low
     clip_high = clip_ratio if clip_high is None else clip_high
 
-    log_ratio = log_prob - old_log_prob.detach()
+    # Ignored observations can have arbitrarily small behavior probabilities.
+    # Mask before exponentiating: multiplying an infinite ratio by zero is NaN.
+    ignored = response_mask == 0
+    log_ratio = (log_prob - old_log_prob.detach()).masked_fill(ignored, 0)
     ratio = log_ratio.exp()
-    advantages = advantages.detach()
+    advantages = advantages.detach().masked_fill(ignored, 0)
     unclipped = -advantages * ratio
     clipped = -advantages * ratio.clamp(1 - clip_low, 1 + clip_high)
     pg_losses = torch.maximum(unclipped, clipped)

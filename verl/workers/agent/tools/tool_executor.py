@@ -6,7 +6,7 @@ from typing import Dict, Any
 
 from omegaconf import DictConfig, OmegaConf
 
-from verl.workers.agent.tools.base_tool import BaseTool
+from verl.workers.agent.tools.base_tool import BaseTool, ToolExecutionError
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -49,6 +49,7 @@ class ToolExecutor:
             tools_config: The configuration section for tools.
         """
         self.tool_retry_count = tools_config.get("retry_count", 3)
+        self.tool_timeout = tools_config.get("timeout", 120)
         self.fail_on_error = tools_config.get("fail_on_error", False)
         self.tools: Dict[str, BaseTool] = self._load_tools(tools_config)
         self.stop_sequences = [f"</{tag}>" for tag in self.tools.keys()]
@@ -90,8 +91,8 @@ class ToolExecutor:
         
         while retry_count < self.tool_retry_count:
             try:
-                result_text = tool.execute(content)
-                if result_text is not None:  # Allow empty strings as valid results
+                result_text = tool.execute(content, timeout=self.tool_timeout)
+                if result_text:
                     execution_time = time.time() - start_time
                     logger.debug(f"Tool {tool.trigger_tag} executed successfully.")
                     return {
@@ -102,8 +103,17 @@ class ToolExecutor:
                     }
                 else:
                     logger.warning(
-                        f"Tool({tool.trigger_tag}) returned None. Retrying {retry_count + 1}/{self.tool_retry_count}")
+                        f"Tool({tool.trigger_tag}) returned empty output. Retrying {retry_count + 1}/{self.tool_retry_count}")
                     retry_count += 1
+            except ToolExecutionError as e:
+                # Retrying a Python error could repeat side effects. Keep the
+                # traceback as an observation for the model and teacher.
+                return {
+                    "success": False,
+                    "retry_count": retry_count,
+                    "execution_time": time.time() - start_time,
+                    "result": str(e),
+                }
             except Exception as e:
                 logger.error(
                     f"Tool({tool.trigger_tag}) execution failed. Retrying {retry_count + 1}/{self.tool_retry_count}: {e}")
@@ -115,32 +125,19 @@ class ToolExecutor:
             "success": False,
             "retry_count": retry_count,
             "execution_time": execution_time,
-            "result": f"Tool({tool.trigger_tag}) failed after multiple retries."
+            "result": f"Error: Tool({tool.trigger_tag}) failed after {retry_count} attempts."
         }
 
     @staticmethod
-    def extract_content(text: str, tag: str) -> str:
-        """
-        Extracts content from within the last <tag>...</tag> block in a string.
-
-        Args:
-            text: The text containing the tagged content.
-            tag: The tag to look for (e.g., 'tool_code').
-
-        Returns:
-            The extracted content, or an empty string if not found.
-        """
-        try:
-            start_tag = f"<{tag}>"
-            end_tag = f"</{tag}>"
-            # Find the last occurrence of the end tag first
-            end_pos = text.rindex(end_tag)
-            # Then find the last start tag before that end tag
-            start_pos = text.rindex(start_tag, 0, end_pos)
-            return text[start_pos + len(start_tag):end_pos].strip()
-        except ValueError:
-            logger.warning(f"Could not extract content for tag '{tag}' from text.")
+    def extract_content(tokenizer, generated_tokens, tag: str) -> str:
+        """Parse only the current generation, never instructions or earlier observations."""
+        text = tokenizer.decode(generated_tokens, skip_special_tokens=False)
+        end_tag = f"</{tag}>"
+        before_end, end, _ = text.rpartition(end_tag)
+        _, start, content = before_end.rpartition(f"<{tag}>")
+        if not start or not end or end_tag in content:
             return ""
+        return content.strip()
 
     def has_tools(self) -> bool:
         """Checks if any tools are loaded."""

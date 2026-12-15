@@ -4,7 +4,6 @@ export VLLM_USE_V1=1
 export PYTHONUNBUFFERED=1
 ulimit -c 0
 
-export WANDB_ENTITY="sample-efficient-rlvr"
 export EXPERIMENT=${1:-"experiment"}
 CONFIG_NAME=${2:-"ppo_trainer"}
 export TASK=${3:-"datasets/tooluse"}
@@ -21,6 +20,5 @@ fi
 echo "Experiment: $EXPERIMENT"
 echo "Config: $CONFIG_NAME"
 echo "Task: $TASK"
-echo "Arguments: $@"
 
 python -m verl.trainer.main_ppo --config-name "$CONFIG_NAME" "$@"

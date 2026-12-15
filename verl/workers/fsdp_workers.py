@@ -153,7 +153,7 @@ class ActorRolloutRefWorker(Worker):
                 self.config.actor.ppo_micro_batch_size //= self.device_mesh.size() // self.ulysses_sequence_parallel_size
                 self.config.actor.ppo_micro_batch_size_per_gpu = self.config.actor.ppo_micro_batch_size
 
-            if self.config.actor.ppo_micro_batch_size_per_gpu is not None:
+            if not self.config.actor.use_dynamic_bsz and self.config.actor.ppo_micro_batch_size_per_gpu is not None:
                 assert self.config.actor.ppo_mini_batch_size % self.config.actor.ppo_micro_batch_size_per_gpu == 0, f"normalized ppo_mini_batch_size {self.config.actor.ppo_mini_batch_size} should be divisible by ppo_micro_batch_size_per_gpu {self.config.actor.ppo_micro_batch_size_per_gpu}"
                 assert self.config.actor.ppo_mini_batch_size // self.config.actor.ppo_micro_batch_size_per_gpu > 0, f"normalized ppo_mini_batch_size {self.config.actor.ppo_mini_batch_size} should be larger than ppo_micro_batch_size_per_gpu {self.config.actor.ppo_micro_batch_size_per_gpu}"
 
@@ -603,7 +603,7 @@ class ActorRolloutRefWorker(Worker):
                         self.actor.teacher_module = TrustRegionTeacher(
                             ref_module=self.ref_module_fsdp,
                             student_module=self.actor_module_fsdp,
-                            mix_coef=crpo_cfg.get("teacher_update_rate", 0.0),
+                            mix_coef=crpo_cfg.get("teacher_update_rate", 0.1),
                         )
                     else:
                         self.actor.teacher_module = self.ref_module_fsdp

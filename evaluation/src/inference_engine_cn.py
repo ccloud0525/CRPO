@@ -13,7 +13,8 @@ from vllm import SamplingParams
 from .prompt_manager import PromptManager
 from .data_loader import DataLoader
 from .tools.tool_executor import ToolExecutor
-from .tools import PythonTool, BingSearchToolSDScn
+from .tools import PythonTool, BingSearchTool, BingSearchToolSDScn
+from .vllm_client_pool import VLLMClientPool
 
 from .sample_processor import (
     SampleProcessor,
@@ -35,7 +36,7 @@ class AsyncInference:
             args.model_path, trust_remote_code=True
         )
         self.data_loaders = [
-            DataLoader(dataset_name, args.dataset_path)
+            DataLoader(dataset_name, args.data_path)
             for dataset_name in args.dataset_name
         ]
         self.args.sampling_params = SamplingParams(

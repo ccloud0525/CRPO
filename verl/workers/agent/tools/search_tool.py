@@ -89,7 +89,9 @@ class BingSearchTool(BaseTool):
             cache_dir.mkdir(exist_ok=True)
             self._cache_file = cache_dir / "bing_search_cache.json"
         else:
-            self._cache_file = pathlib.Path(cache_file)
+            self._cache_file = pathlib.Path(cache_file).expanduser()
+            if self._cache_file.is_dir():
+                raise IsADirectoryError(f"Search cache must be a JSON file: {self._cache_file}")
             self._cache_file.parent.mkdir(parents=True, exist_ok=True)
         
         # Create lock file path
@@ -203,18 +205,19 @@ class BingSearchTool(BaseTool):
             with open(self._cache_file, "r", encoding="utf-8") as f:
                 file_data = json.load(f)
             
-            # Update in-memory cache
+            if not isinstance(file_data, dict):
+                raise ValueError("Search cache must contain a JSON object")
+            # Other threads may have added queries not yet flushed to disk.
             with self._cache_lock:
+                file_data.update(self._cache)
                 self._cache = file_data
             
             self._last_cache_check = time.time()
             print(f"Loaded {len(self._cache)} cache entries from {self._cache_file}")
         except json.JSONDecodeError:
-            print(f"Cache file {self._cache_file} contains invalid JSON, using empty cache")
-            self._cache = {}
+            print(f"Cache file {self._cache_file} contains invalid JSON, ignoring it")
         except Exception as e:
             print(f"Failed to load cache file: {str(e)}")
-            self._cache = {}
         finally:
             if lock_fd:
                 self._release_file_lock(lock_fd)
@@ -289,8 +292,9 @@ class BingSearchTool(BaseTool):
             self._cache_mod_time = os.path.getmtime(self._cache_file)
             print(f"Cache saved to {self._cache_file} with {len(merged_cache)} entries")
             
-            # Update in-memory cache with merged data
+            # Preserve queries that arrived during file I/O after the snapshot.
             with self._cache_lock:
+                merged_cache.update(self._cache)
                 self._cache = merged_cache
                 
         except Exception as e:

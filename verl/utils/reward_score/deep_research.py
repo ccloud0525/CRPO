@@ -223,9 +223,11 @@ def compute_score(data_source: str, solution_str: str, ground_truth: Any, extra_
     if f1_score > 0:
         multi_tool = {tool for tool, _ in extract_tool_blocks(solution_str)} == {"search", "python"}
         result["score"] = f1_score + (0.1 if multi_tool else 0.0)
-        result["reason"] = f"correct answer, get f1 score: {f1_score}" + (" and multi-tool bonus: 0.1" if multi_tool else "")
+        outcome = "correct" if result["success"] else "partial"
+        result["reason"] = f"{outcome} answer, F1: {f1_score}" + (" and multi-tool bonus: 0.1" if multi_tool else "")
     else:
         result["reason"] = f"wrong answer but good format: {answer}"
+    if not result["success"]:
         correctness_feedback = bool(extra_info.get("correctness_feedback", False)) if extra_info else False
         result["feedback"] = build_wrong_answer_feedback(solution_str, answer, ground_truth, correctness_feedback)
     return result

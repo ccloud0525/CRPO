@@ -39,10 +39,12 @@ def test_seqlen_balancing():
 
 
 def _worker(rank, world_size, init_method, max_token_len, use_same_dp, min_mb):
-    # 1) init process group & CUDA
-    torch.cuda.set_device(rank)
+    use_cuda = torch.cuda.device_count() >= world_size
+    device = torch.device("cuda", rank) if use_cuda else torch.device("cpu")
+    if use_cuda:
+        torch.cuda.set_device(rank)
     dist.init_process_group(
-        backend="nccl",
+        backend="nccl" if use_cuda else "gloo",
         init_method=init_method,
         world_size=world_size,
         rank=rank,
@@ -50,7 +52,7 @@ def _worker(rank, world_size, init_method, max_token_len, use_same_dp, min_mb):
 
     # 2) build a small random batch (each rank different length to force mismatch)
     torch.manual_seed(42 + rank)
-    input_ids = torch.randint(0, 10, (20 + rank * 5, 100), device=f"cuda:{rank}")
+    input_ids = torch.randint(0, 10, (20 + rank * 5, 100), device=device)
     attention_mask = create_random_mask(
         input_ids=input_ids,
         max_ratio_of_left_padding=0.1,
@@ -75,19 +77,12 @@ def _worker(rank, world_size, init_method, max_token_len, use_same_dp, min_mb):
     total_seqlen = seq_len_effective.sum().item()
     local = min(len(seq_len_effective), ceildiv(total_seqlen, max_token_len))
 
-    if min_mb is not None:
-        expected = max(local, min_mb)
-        assert len(micros) == expected
+    assert len(micros) >= max(local, min_mb or 1)
+    assert all(0 < micro["attention_mask"].sum() <= max_token_len for micro in micros)
     if use_same_dp:
-        # gather all local_counts
-        counts = [torch.zeros(1, device=f"cuda:{rank}") for _ in range(world_size)]
-        counts[rank].fill_(local)
-        dist.all_gather(counts, counts[rank])
-        expected = max(int(c.item()) for c in counts)
-        assert len(micros) == expected
-    else:
-        # if neither, we get the local natural count
-        assert len(micros) == local
+        counts = [None] * world_size
+        dist.all_gather_object(counts, len(micros))
+        assert len(set(counts)) == 1
 
     # 5) reconstruction sanity: concat→reverse_idx→orig
     flat = torch.cat(micros, dim=0)
