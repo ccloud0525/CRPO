@@ -2,10 +2,6 @@
 
 **Official implementation of the paper accepted at AAAI 2027:** [Contrastive Reinforced Policy Optimization via Privileged Self-Distillation](https://arxiv.org/pdf/2607.28026).
 
-Xingjian Wu<sup>†</sup>, Junlin Liu<sup>†</sup>, Xingchen Liu<sup>†</sup>, Xuhang Zhu<sup>†</sup>, Jianing Wang, Linsen Guo<sup>‡</sup>, Xiaoyu Li, Xuezhi Cao, Xunliang Cai  
-**Meituan**  
-<sup>†</sup> Equal contribution. <sup>‡</sup> Corresponding author.
-
 [Paper](https://arxiv.org/pdf/2607.28026) · [Method](#method) · [Training](#training) · [Evaluation](#evaluation) · [Citation](#citation)
 
 ## Introduction
@@ -20,66 +16,76 @@ The paper evaluates CRPO and its reward-augmented variant, **CRPO\***, on mathem
 
 ## Method
 
-For a prompt $x$, sample $G$ rollouts. At a model-generated position $(i,t)$, the student sees $S_{i,t}=(x,y_{i,<t})$ and the teacher sees $T_{i,t}=(x,f_i,y_{i,<t})$, where $f_i$ contains privileged feedback. Tool outputs remain part of the context but are excluded from the optimization mask.
+For a prompt $`x`$, sample $`G`$ rollouts. At a model-generated position $`(i,t)`$, the student sees $`S_{i,t}=(x,y_{i,\lt t})`$ and the teacher sees $`T_{i,t}=(x,f_i,y_{i,\lt t})`$, where $`f_i`$ contains privileged feedback. Tool outputs remain part of the context but are excluded from the optimization mask.
 
 ### Student top-K distributions and detached teacher
 
-Write $s=\pi_\theta(\cdot\mid S_{i,t})$ and $q=\operatorname{sg}(\pi_{\theta'}(\cdot\mid T_{i,t}))$, where $\operatorname{sg}$ stops the teacher gradient. Select $\mathcal V_K=\operatorname{TopK}(s)$ **from the student**, then evaluate both distributions on this same support. Preserve the original probabilities and aggregate all omitted vocabulary mass into one tail symbol:
+Write $`s=\pi_\theta(\cdot\mid S_{i,t})`$ and $`q=\operatorname{sg}(\pi_{\theta'}(\cdot\mid T_{i,t}))`$, where $`\operatorname{sg}`$ stops the teacher gradient. Select $`\mathcal{V}_K=\operatorname{TopK}(s)`$ **from the student**, then evaluate both distributions on this same support. Preserve the original probabilities and aggregate all omitted vocabulary mass into one tail symbol:
 
-$$
-s_{\mathrm{tail}}=1-\sum_{v\in\mathcal V_K}s_v,
-\qquad q_{\mathrm{tail}}=1-\sum_{v\in\mathcal V_K}q_v.
-$$
+```math
+\begin{aligned}
+s_{\mathrm{tail}} &= 1-\sum_{v\in\mathcal{V}_K}s_v, \\
+q_{\mathrm{tail}} &= 1-\sum_{v\in\mathcal{V}_K}q_v.
+\end{aligned}
+```
 
 The reverse KL and entropy approximations include that tail:
 
-$$
+```math
+\begin{aligned}
 \widehat{\mathrm{KL}}_K(s\Vert q)
-=\sum_{v\in\mathcal V_K}s_v\log\frac{s_v}{q_v}
-+s_{\mathrm{tail}}\log\frac{s_{\mathrm{tail}}}{q_{\mathrm{tail}}},
-$$
+&= \sum_{v\in\mathcal{V}_K}s_v\log\frac{s_v}{q_v} \\
+&\quad + s_{\mathrm{tail}}\log\frac{s_{\mathrm{tail}}}{q_{\mathrm{tail}}}.
+\end{aligned}
+```
 
-$$
-\widehat H_K(r)=-\sum_{v\in\mathcal V_K}r_v\log r_v-r_{\mathrm{tail}}\log r_{\mathrm{tail}},
+```math
+\begin{aligned}
+\widehat{H}_K(r)
+&= -\sum_{v\in\mathcal{V}_K}r_v\log r_v \\
+&\quad - r_{\mathrm{tail}}\log r_{\mathrm{tail}},
 \qquad r\in\{s,q\}.
-$$
+\end{aligned}
+```
 
-This is a coarsened $K+1$-symbol distribution, rather than a renormalization of the top-K probabilities alone. The paper uses $K=100$.
+This is a coarsened $`K+1`$-symbol distribution, rather than a renormalization of the top-K probabilities alone. The paper uses $`K=100`$.
 
 ### Entropy-gap selection and group contrast
 
-Let $\mathcal M_x$ contain all eligible model-generated positions across the rollouts **for the same prompt**. Rank the signed gap $\Delta_{i,t}=\widehat H_K(s)-\widehat H_K(q)$ within $\mathcal M_x$. The bottom $p$ fraction forms $\mathcal P_x$; the remaining positions form $\mathcal N_x$. Selection is detached from the gradient. A small gap is the paper's proxy for reflective exploration; a large gap indicates possible exposure bias.
+Let $`\mathcal{M}_x`$ contain all eligible model-generated positions across the rollouts **for the same prompt**. Rank the signed gap $`\Delta_{i,t}=\widehat{H}_K(s)-\widehat{H}_K(q)`$ within $`\mathcal{M}_x`$. The bottom $`p`$ fraction forms $`\mathcal{P}_x`$; the remaining positions form $`\mathcal{N}_x`$. Selection is detached from the gradient. A small gap is the paper's proxy for reflective exploration; a large gap indicates possible exposure bias.
 
-With $\operatorname{sim}_{i,t}=-\widehat{\mathrm{KL}}_K(s\Vert q)$, the per-prompt objective is
+With $`\operatorname{sim}_{i,t}=-\widehat{\mathrm{KL}}_K(s\Vert q)`$, the per-prompt objective is
 
-$$
-\mathcal L_{\mathrm{CRPO}}(x)
-=-\log\frac{\sum_{(i,t)\in\mathcal P_x}\exp(\operatorname{sim}_{i,t}/\tau)}
-{\sum_{(i,t)\in\mathcal M_x}\exp(\operatorname{sim}_{i,t}/\tau)}.
-$$
+```math
+\mathcal{L}_{\mathrm{CRPO}}(x)
+=-\log\frac{\sum_{(i,t)\in\mathcal{P}_x}\exp(\operatorname{sim}_{i,t}/\tau)}
+{\sum_{(i,t)\in\mathcal{M}_x}\exp(\operatorname{sim}_{i,t}/\tau)}.
+```
 
-Training averages the group objectives. Minimization pulls positive positions toward the teacher and pushes negative positions away. The numerator is a sum, with no additional division by the number of positive positions. The paper uses $p=0.3$ and $\tau=1.0$.
+Training averages the group objectives. Minimization pulls positive positions toward the teacher and pushes negative positions away. The numerator is a sum, with no additional division by the number of positive positions. The paper uses $`p=0.3`$ and $`\tau=1.0`$.
 
 ### CRPO, CRPO*, and the EMA teacher
 
 **CRPO** uses the contrastive objective alone. **CRPO\*** adds the clipped, outcome-level GRPO objective, with its frozen-reference KL coefficient set to zero:
 
-$$
-\mathcal L_{\mathrm{CRPO}^{*}}
-=\mathcal L_{\mathrm{GRPO},\,\beta=0}+\lambda\mathcal L_{\mathrm{CRPO}},
-\qquad \lambda=5.
-$$
+```math
+\begin{aligned}
+\mathcal{L}_{\mathrm{CRPO}^{*}}
+&= \mathcal{L}_{\mathrm{GRPO},\,\beta=0}+\lambda\mathcal{L}_{\mathrm{CRPO}}, \\
+\lambda &= 5.
+\end{aligned}
+```
 
 Standalone CRPO omits the outcome-level policy-gradient term. The provided training pipeline still uses reference answers and verifier feedback to construct privileged teacher contexts. Demonstrations require explicit verified-success metadata; a positive reward or partial answer F1 alone does not establish a successful solution.
 
 The implementation maintains a teacher initialized from the student and updates its parameters by
 
-$$
+```math
 \theta'\leftarrow(1-\alpha)\theta'+\alpha\theta,
 \qquad \alpha=0.1.
-$$
+```
 
-EMA is a **parameter-space surrogate** for stabilizing the teacher. It is not the exact distribution-space trust-region solution derived in the appendix, $q^*\propto\pi_{\theta_{\mathrm{ref}}}^{1-\alpha}\pi_\theta^{\alpha}$. Teacher predictions are detached during student optimization.
+EMA is a **parameter-space surrogate** for stabilizing the teacher. It is not the exact distribution-space trust-region solution derived in the appendix, $`q^*\propto\pi_{\theta_{\mathrm{ref}}}^{1-\alpha}\pi_\theta^{\alpha}`$. Teacher predictions are detached during student optimization.
 
 ## Repository structure
 
@@ -170,14 +176,13 @@ The algorithm settings are under `actor_rollout_ref.actor` in [crpo_trainer.yaml
 | --- | --- | --- |
 | `policy_loss.loss_mode` | `crpo` | Select the CRPO objective |
 | `crpo.entropy_deviation_threshold` | `0.3` | Bottom fraction of entropy gaps selected as positives; not an absolute gap threshold |
-| `crpo.temperature` | `1.0` | Contrastive temperature $\tau$ |
-| `crpo.full_logit_distillation` | `true` | Use distribution-level student/teacher supervision |
+| `crpo.temperature` | `1.0` | Contrastive temperature $`\tau`$ |
 | `crpo.distillation_topk` | `100` | Student-selected vocabulary support |
 | `crpo.distillation_add_tail` | `true` | Include the remaining mass in both KL and entropy |
 | `crpo.teacher_regularization` | `ema` | Maintain an EMA teacher |
 | `crpo.teacher_update_rate` | `0.1` | Student weight in the EMA update |
 | `crpo.combine_grpo` | `false` / `true` | CRPO / CRPO\* |
-| `crpo.crpo_weight` | `5.0` | Contrastive weight $\lambda$ in CRPO\* |
+| `crpo.crpo_weight` | `5.0` | Contrastive weight $`\lambda`$ in CRPO\* |
 | `crpo.grpo_weight` | `1.0` | Outcome-level objective weight in CRPO\* |
 
 The launchers select standalone CRPO by default. Set `COMBINE_GRPO=True` in the chosen launcher for CRPO\*. It maps to the Hydra override `actor_rollout_ref.actor.crpo.combine_grpo=true`; retain `actor_rollout_ref.actor.use_kl_loss=False` and `algorithm.kl_ctrl.kl_coef=0.0` to disable frozen-reference KL. The `self_distillation` section controls successful-demonstration selection and environment-feedback prompts.
